@@ -1,0 +1,74 @@
+name: Community Board Registry / Реестр спасённых карт
+description: "Share one tested V100 and its results. / Опишите одну проверенную V100 и результаты тестов."
+title: "[Registry] V100 — "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This is a **public, searchable** registry of used boards. A serial or ECID is optional. Remove private hostnames, IP addresses, usernames and all other boards' IDs from every field and screenshot. Do not upload `.zmap` files or firmware.
+
+        Это **открытый реестр** подержанных плат с возможностью поиска. Серийный номер или ECID можно не указывать. Уберите из всех полей и снимков имена хостов, IP-адреса, логины и номера остальных плат. Не загружайте файлы `.zmap` и прошивки.
+  - type: dropdown
+    id: sku
+    attributes:
+      label: Form factor & SKU / Исполнение и модель
+      options:
+        - SXM2-32GB
+        - SXM2-16GB
+        - PCIe-32GB
+        - PCIe-16GB
+        - FHHL
+    validations:
+      required: true
+  - type: dropdown
+    id: identity
+    attributes:
+      label: Identity type / Источник идентификатора
+      options:
+        - InfoROM OBD
+        - Fuse ECID
+    validations:
+      required: true
+  - type: input
+    id: board-id
+    attributes:
+      label: Board ID / ECID
+      description: "Optional. Leave blank and redact it in info unless you want it indexed publicly. / Добровольно. Если не хотите открытого поиска по номеру, оставьте поле пустым и удалите номер из info."
+    validations:
+      required: false
+  - type: input
+    id: live
+    attributes:
+      label: Live usable HBM2 (GiB & %) / Доступная HBM2 (ГиБ и %)
+      description: "Use Live and Live ratio, before RM reservations. / Укажите Live и Live ratio до резервов RM."
+      placeholder: "27.75 GiB (86.71%)"
+    validations:
+      required: true
+  - type: dropdown
+    id: profile
+    attributes:
+      label: Active profile / Активный профиль
+      description: "Choose stock alone or all active limits. / Выберите только stock или все действующие ограничения."
+      multiple: true
+      options:
+        - stock
+        - xbar_ndiv
+        - no_pmgr
+        - HBM2 step-down
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Host platform & adapter / Платформа и переходник
+      description: "CPU, motherboard, adapter revision, PCIe width, switch. / Процессор, плата, ревизия адаптера, ширина PCIe, коммутатор."
+    validations:
+      required: true
+  - type: textarea
+    id: results
+    attributes:
+      label: zebra-v100 info + stress test / Паспорт и стресс-тест
+      description: "Paste a redacted excerpt. Include version, profile values, workload, duration, tested GiB, temperature, errors and Xid. Say if not tested. / Вставьте очищенную выдержку. Укажите версию, параметры профиля, нагрузку, длительность, проверенный объём, температуру, ошибки и Xid. Если теста не было, укажите это."
+      render: text
+    validations:
+      required: true

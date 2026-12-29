@@ -1,0 +1,652 @@
+#!/usr/bin/python3 -I
+"""Zebra V100 1.1.0 • GV100 management and portable passport tools."""
+import argparse
+import contextlib
+import errno
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess as sp
+import sys
+import runpy
+import time
+from pathlib import Path
+
+VERSION = '1.1.0'
+PCI = Path('/sys/bus/pci/devices')
+MODULES = Path('/sys/module')
+DEV = Path('/dev')
+MISC = Path('/sys/class/misc')
+PROC = Path('/proc/driver/nvidia/gpus')
+FW = Path('/lib/firmware/nvidia-rs')
+MAPS = FW / 'zebra'
+PROFILES = Path('/etc/zebra-v100/profiles.conf')
+QUALIFIED = Path('/var/lib/zebra-v100/qualified.json')
+STATE = Path('/run/zebra-v100.json')
+PARK = Path('/run/zebra-v100-parked.json')
+LOCK = Path('/run/zebra-v100.lock')
+LAUNCHER = '/usr/local/lib/zebra-v100/rmapi_namespace_launcher.py'
+# -I: load only bundled files, never add cwd or a supplied sysroot to sys.path.
+PREFIX = Path(__file__).resolve().parents[1]
+LIB = PREFIX if PREFIX.name == 'packaging' else PREFIX/'lib/zebra-v100'
+doctor = runpy.run_path(str(LIB/'zebra_doctor.py'))
+codec = runpy.run_path(str(LIB/'zmap_tools.py'))
+BDF, MODELS = doctor['BDF'], doctor['MODELS']
+MAX_GPUS = 16
+HDR, SIZES = codec['HDR'], codec['SIZES']
+require, serial, atomic = codec['require'], codec['serial'], codec['atomic']
+read_map, pack, verify = codec['read_map'], codec['pack'], codec['verify']
+merge_zmaps = codec['merge_zmaps']
+
+
+def zmap(a):
+    if a.operation == 'merge':
+        sn, v, pfns, n, crc = merge_zmaps(a.input, a.second, a.output)
+        print(f'OK serial={sn} v{v} total_pfns={pfns} raw_bad_pfns={n} crc32_ieee={crc:08x}')
+        return
+    paths = sorted(MAPS.glob('zebra-*.zmap')) if a.operation == 'list' else [a.input]
+    for path in paths:
+        data = read_map(path)
+        if a.operation == 'pack':
+            require(not a.sha256 or hashlib.sha256(data).hexdigest() == a.sha256.lower(), 'SHA256 mismatch')
+            data = pack(data, a.serial, a.version)
+        sn, v, pfns, n, crc = verify(data, path.stem[6:] if a.operation == 'list' else a.serial)
+        if a.operation in ('pack','unpack'):
+            require(a.output.resolve() != path.resolve(), 'output would replace input')
+            atomic(a.output, data if a.operation == 'pack' else data[HDR.size:])
+        if getattr(a,'serial_only',False):
+            print(sn)
+        else:
+            print(f'OK serial={sn} v{v} total_pfns={pfns} raw_bad_pfns={n} crc32_ieee={crc:08x}')
+
+
+def text(path, default=''):
+    try:
+        return path.read_text().strip()
+    except FileNotFoundError:
+        return default
+
+
+def device_id(d):
+    return text(d/'device').lower()[2:]
+
+
+def eligible(d):
+    dev = device_id(d)
+    cls = text(d/'class')[:6]
+    return (BDF.fullmatch(d.name) and text(d/'vendor') == '0x10de' and dev in MODELS
+            and (cls == '0x0302' or (dev == '1dba' and cls == '0x0300'))
+            and text(d/'boot_vga') != '1' and not (d/'physfn').exists()
+            and not (dev == '1dba' and text(d/'subsystem_vendor') == '0x10de'
+                     and text(d/'subsystem_device') == '0x12eb'))
+
+
+def discover():
+    cards, other = [], []
+    for d in sorted(PCI.glob('*')):
+        if text(d/'vendor') == '0x10de' and text(d/'class').startswith('0x03'):
+            (cards if eligible(d) else other).append(d)
+    return cards, 'hybrid' if other else 'dedicated'
+
+
+def driver(d):
+    link = d/'driver'
+    return link.resolve(strict=True).name if link.is_symlink() else ''
+
+
+def info(d):
+    sn, result, pfns, bad, ms = (d/'nvidia_rs_zebra').read_text().split()
+    serial(sn)
+    require(result in ('CACHED','HEALTHY','CALIBRATED') and int(pfns) in SIZES
+            and 0 <= int(bad) <= int(pfns), 'invalid kernel status')
+    return sn, result, int(pfns), int(bad), int(ms)
+
+
+def sensor(d, name, scale=1):
+    for f in d.glob('hwmon/hwmon*/'+name):
+        try:
+            return f'{int(text(f))/scale:.0f}'
+        except (ValueError, OSError):
+            pass
+    return '-'
+
+
+def status(dry=False):
+    cards, mode = discover()
+    print(f'Zebra V100 {VERSION} | {mode} | {len(cards)} GPU' + (' | dry-run, read only' if dry else ''))
+    print('PCI           MODEL          SERIAL               PASSPORT              LIVE GiB     %      MHz    °C')
+    for d in cards:
+        model = MODELS[device_id(d)]
+        sn = live = pct = clock = temp = '-'
+        result = driver(d) or 'unbound'
+        if result == 'nvidia_rs' and (d/'nvidia_rs_zebra').exists():
+            sn, result, n, bad, ms = info(d)
+            if device_id(d) == '1db7':
+                model = 'FHHL-16GB' if n == SIZES[0] else 'DGXS-32GB'
+            result += f' {ms/1000:.1f}s'
+            live, pct = f'{(n-bad)/262144:.3f}', f'{100*(n-bad)/n:.2f}'
+            clock, temp = sensor(d,'gpc_clock_mhz'), sensor(d,'temp1_input',1000)
+        print(f'{d.name:13} {model:14} {sn:20} {result:21} {live:>8} {pct:>7} {clock:>7} {temp:>5}')
+    if cards:
+        print('P0 target 1290 MHz; - = not reported. Live includes PBL/WPR exclusions, before RM reservations.')
+    require(len(cards) <= MAX_GPUS, 'more than 16 cards; refusing partial cluster')
+
+
+def save(d):
+    sn, result, pfns, bad, _ = info(d)
+    data = read_map(d/'nvidia_rs_zmap')
+    _, version, _, raw, _ = verify(data, sn, pfns)
+    require(raw <= bad and (result == 'CACHED' or version == 2), 'kernel map/status mismatch')
+    require(result != 'HEALTHY' or bad == 0, 'nonempty fast path')
+    MAPS.mkdir(mode=0o755, parents=True, exist_ok=True)
+    require(not MAPS.is_symlink(), 'unsafe firmware directory')
+    dst = MAPS/f'zebra-{sn}.zmap'
+    require(not dst.is_symlink(), 'unsafe map path')
+    if not dst.exists() or read_map(dst) != data:
+        atomic(dst, data, 0o644)
+        print('saved', dst)
+    return sn
+
+
+def call(*args):
+    sp.run(args, check=True)
+
+
+def idle(nodes):
+    if not nodes:
+        return
+    require(shutil.which('fuser'), 'install psmisc')
+    # A udev change can briefly reopen the stock minor even after settle.
+    # Retry a positive owner result only; inspection errors never mean idle.
+    for delay in (0,0.15,0.35,0.5,1.0):
+        if delay:
+            time.sleep(delay)
+        check = sp.run(['fuser','-s',*nodes], stderr=sp.PIPE)
+        if check.returncode==1 and not check.stderr:
+            return
+        if check.returncode!=0 or check.stderr:
+            break
+    raise ValueError('busy or inaccessible GPU; close clients: '+str(nodes))
+
+
+def preflight(d):
+    owner = driver(d)
+    require(eligible(d) and owner in ('','nvidia'), f'{d.name}: unsafe or foreign driver {owner}')
+    require(text(d/'driver_override') in ('','(null)'), f'{d.name}: PCI override present')
+    require(not any(text(p)=='connected' for p in d.glob('drm/card*/card*-*/status')),
+            f'{d.name}: monitor attached; use a headless GPU')
+    nodes = [d/'resource0']
+    require(nodes[0].exists(), f'{d.name}: missing BAR0; check BIOS Above 4G and PCI resources')
+    if owner:
+        details = (PROC/d.name/'information').read_text()
+        minor = re.search(r'(?m)^Device Minor:\s*(\d+)', details)
+        require(minor, f'{d.name}: unknown stock minor')
+        node = DEV/('nvidia'+minor[1])
+        if not node.exists() and shutil.which('nvidia-modprobe'):
+            call('nvidia-modprobe','-c',minor[1])
+        require(node.is_char_device() and node.stat().st_rdev==os.makedev(195,int(minor[1])),
+                f'missing or wrong stock minor {node}')
+        nodes.append(node)
+        for entry in (d/'drm').glob('*'):
+            if (DEV/'dri'/entry.name).is_char_device():
+                nodes.append(DEV/'dri'/entry.name)
+    idle(nodes)
+    return owner
+
+
+def minors(cards):
+    found = {}
+    for d in cards:
+        require(eligible(d) and driver(d) == 'nvidia_rs', f'{d.name}: not ready')
+    for node in DEV.glob('nvidia-rs-rmapi-gpu*'):
+        idx = node.name[len('nvidia-rs-rmapi-gpu'):]
+        d = (MISC/node.name/'device').resolve(strict=True)
+        require(idx.isdecimal() and int(idx)<MAX_GPUS and node.is_char_device() and
+                (PCI/d.name) in cards and (PCI/d.name).resolve()==d and d.name not in found,
+                'foreign or duplicate RM minor')
+        found[d.name] = (int(idx),node)
+    require(len(found)==len(cards)>0 and {k for k,_ in found.values()}==set(range(len(cards))),
+            'missing or non-dense RM minors')
+    return found
+
+
+def profile_row(sn, fields):
+    serial(sn)
+    values = {}
+    require(fields, 'specify no_pmgr=1 and/or xbar_ndiv=74..163')
+    for field in fields:
+        key, _, val = field.partition('=')
+        require(key not in values and ((key == 'no_pmgr' and val == '1') or
+                (key == 'xbar_ndiv' and re.fullmatch('[1-9][0-9]{1,2}', val)
+                 and 74 <= int(val) <= 163)), 'invalid or duplicate profile option: '+field)
+        values[key] = val
+    return values
+
+
+def profiles():
+    rows = {}
+    for path in (PROFILES.parent, PROFILES):
+        require(not path.is_symlink(), 'unsafe profile symlink')
+        if path.exists():
+            st = path.stat()
+            require(st.st_uid == os.geteuid() and not st.st_mode & 0o022, 'unsafe profile permissions')
+    for line in text(PROFILES).splitlines():
+        parts = line.partition('#')[0].split()
+        if parts:
+            sn = parts[0]
+            require(sn not in rows and len(rows) < MAX_GPUS, 'duplicate or excess profile')
+            rows[sn] = profile_row(sn, parts[1:])
+    return rows
+
+
+def profile(a):
+    rows = profiles()
+    if a.operation != 'list':
+        serial(a.serial)
+        if a.operation == 'clear':
+            require(a.serial in rows, 'profile not found')
+            del rows[a.serial]
+        else:
+            rows[a.serial] = profile_row(a.serial, a.fields)
+            require(len(rows) <= MAX_GPUS, 'too many profiles')
+    data = ''.join(sn+' '+' '.join(k+'='+v for k,v in sorted(row.items()))+'\n'
+                   for sn,row in sorted(rows.items()))
+    if a.operation == 'list':
+        print(data, end='')
+        receipt=json.loads(text(QUALIFIED,'{}'))
+        if isinstance(receipt,dict) and receipt.get('version')==VERSION and receipt.get('policy')==rows:
+            for sn in sorted(receipt['maps'].keys()-rows.keys()):
+                print(sn,'stock (CUDA verified)')
+        return
+    PROFILES.parent.mkdir(mode=0o700, exist_ok=True)
+    atomic(PROFILES, data.encode())
+    print('Saved for next module load; restart only with all clients stopped.')
+    if any('no_pmgr' in row for row in rows.values()):
+        print('WARNING: open-loop power; independent power monitoring required.', file=sys.stderr)
+
+
+def module_args(cards, mode, force=None, policy=None):
+    require(1 <= len(cards) <= MAX_GPUS, 'need 1..16 eligible GV100 cards')
+    args = ['pci_target='+','.join(d.name for d in cards), 'v100_zebra_mask=1',
+            'v100_zebra_cache=1', 'v100_zebra_auto_fastcheck=1', 'v100_pmu_volt=0',
+            'v100_p0_gpc_ndiv=172', 'idle_pstate=0', 'disable_ecc=1', 'nvlink=1',
+            'driver_version=580.178.04','runtime_engines=1','uvm_sysfs_compat=1',
+            'uvm_pma_window=0','uvm_hmm_migration=0',
+            'compat_chardev_major='+str(int(mode=='dedicated')),
+            'v100_zebra_rescan='+str(int(force=='*'))]
+    rows = sorted((profiles() if policy is None else policy).items())
+    omit = [sn for sn, row in rows if 'no_pmgr' in row]
+    caps = [(sn,row['xbar_ndiv']) for sn,row in rows if 'xbar_ndiv' in row]
+    if omit:
+        args += ['v100_pmu_power=0', 'v100_no_pmgr_sn='+','.join(omit)]
+    if caps:
+        args += ['v100_zebra_fabric_sn='+','.join(sn for sn,_ in caps),
+                 'v100_zebra_fabric_ndiv='+','.join(cap for _,cap in caps),
+                 'v100_zebra_fabric_mask='+','.join('1' for _ in caps)]
+    if force and force != '*':
+        serial(force)
+        args.append('v100_zebra_rescan_serial='+force)
+    return args
+
+
+def wait_ready(cards, mode):
+    # devtmpfs/udev may still be publishing aliases after the PCI probe.
+    deadline = time.monotonic()+10
+    while True:
+        try:
+            mapping=minors(cards)
+            require((DEV/'nvidia-rs-uvm').is_char_device() and (DEV/'nvidia-rs-rmapi-ctl').is_char_device(),
+                    'missing RM/UVM nodes')
+            if mode=='dedicated':
+                for name,minor in [('nvidiactl',255)]+[('nvidia'+str(i),i) for i,_ in mapping.values()]:
+                    node=DEV/name
+                    require(node.is_char_device() and node.stat().st_rdev==os.makedev(195,minor), 'missing '+str(node))
+            return
+        except (FileNotFoundError,ValueError):
+            if time.monotonic()>=deadline:
+                raise
+            time.sleep(0.1)
+
+
+def record(state):
+    atomic(STATE, json.dumps(state).encode())
+
+
+def detach(cards):
+    # First open pins DMA/IRQ leases until PCI remove, even after the last
+    # userspace close. Release only this transaction's devices, never force.
+    module=MODULES/'nvidia_rs'
+    def unused():
+        require(not any((module/'holders').iterdir()),'module still in use')
+        idle([n for n in DEV.glob('nvidia-rs*') if n.is_char_device()])
+    require(text(module/'parameters/pci_target')==','.join(d.name for d in cards),'foreign module')
+    unused()
+    if int(text(module/'refcnt','0')):
+        for d in cards:
+            if driver(d)!='nvidia_rs':
+                continue
+            require(eligible(d) and text(d/'driver_override')=='nvidia_rs','changed PCI ownership')
+            unused()
+            (d/'driver/unbind').write_text(d.name)
+            require(not driver(d) and not (d/'nvidia_rs_zmap').exists(),'failed detach '+d.name)
+        unused()
+        require(text(module/'refcnt')=='0','references remain; refusing forced removal')
+    call('rmmod','nvidia_rs')
+
+
+def down(park=False):
+    if not STATE.exists():
+        require(not (MODULES/'nvidia_rs').exists(), 'unmanaged nvidia_rs; not unloading')
+        if not PARK.exists() or park:
+            return
+        os.replace(PARK,STATE)
+    state = json.loads(STATE.read_text())
+    cards = [PCI/name for name in state['drivers']]
+    require(all(eligible(d) for d in cards), 'topology changed; inspect bindings')
+    if (MODULES/'nvidia_rs').exists():
+        require(state['loading'] and text(MODULES/'nvidia_rs/parameters/pci_target') == ','.join(d.name for d in cards),
+                'foreign nvidia_rs, refusing unload')
+        detach(cards)
+    # Keep hybrid cards off the desktop between service activations.
+    if park and state['mode']=='hybrid' and state['ready']:
+        require(all(not driver(d) and text(d/'driver_override')=='nvidia_rs' for d in cards),
+                'unexpected binding while parking')
+        state.update(ready=False,loading=False)
+        record(state)
+        os.replace(STATE,PARK)
+        return
+    uvm = DEV/'nvidia-uvm'
+    if state['uvm'] and uvm.is_symlink() and os.readlink(uvm)=='nvidia-rs-uvm':
+        uvm.unlink()
+    for d in cards:
+        if text(d/'driver_override')=='nvidia_rs':
+            (d/'driver_override').write_text('\n')
+    for name in reversed(state['removed']):
+        if not (MODULES/name).exists():
+            call('modprobe',name)
+    for d in cards:
+        if state['drivers'][d.name]=='nvidia' and not driver(d):
+            (PCI.parent/'drivers/nvidia/bind').write_text(d.name)
+    STATE.unlink()
+    print('Zebra V100 stopped')
+
+
+@contextlib.contextmanager
+def pause_pollers():
+    stopped = []
+    try:
+        for unit in ('cougar-lcd.service', 'nvidia-persistenced.service'):
+            if sp.run(['systemctl','is-active','--quiet',unit]).returncode == 0:
+                print('Pausing',unit,flush=True)
+                call('systemctl','stop',unit)
+                stopped.append(unit)
+        yield
+    finally:
+        # Do not synchronously wait for a unit ordered after our own service.
+        for unit in reversed(stopped):
+            if sp.run(['systemctl','--no-block','start',unit]).returncode:
+                print('WARNING: restore manually:',unit,file=sys.stderr)
+
+
+def qualify(cards, mode):
+    mapping = minors(cards)
+    for d in cards:
+        try:
+            os.close(os.open(mapping[d.name][1], os.O_RDWR | os.O_CLOEXEC))
+        except OSError as exc:
+            if exc.errno not in (errno.EIO,errno.ENODEV,errno.ETIMEDOUT):
+                raise
+            print('First open failed:',d.name,exc,flush=True)
+            return d
+    cmd = ['/usr/bin/python3','-I',str(Path(LAUNCHER).with_name('qualify.py')),*(d.name for d in cards)]
+    if mode=='hybrid':
+        args=['/usr/bin/python3','-I',LAUNCHER]
+        for bdf,(idx,node) in sorted(mapping.items(),key=lambda x:x[1][0]):
+            args+=['--gpu-node',f'{idx}={node}','--bdf',f'{idx}={bdf}']
+        cmd=args+['--',*cmd]
+    p=sp.run(cmd,stdout=sp.PIPE,text=True,timeout=900)
+    print(p.stdout,flush=True)
+    if p.returncode==42:
+        for d in cards:
+            if re.search(r'(?m)^MISMATCH '+re.escape(d.name)+r' [0-9]+$',p.stdout):
+                return d
+    p.check_returncode()
+    require(all('PASS '+d.name+' ' in p.stdout for d in cards),'incomplete CUDA verification')
+
+
+def candidate(d, sn, policy):
+    serial(sn)
+    require(sn not in policy and len(policy)<MAX_GPUS, 'qualification failed; not overriding an existing profile')
+    row={'xbar_ndiv':'74'}
+    if device_id(d) in ('1db1','1db5'):
+        row['no_pmgr']='1'
+    print('Retrying',d.name,sn,row,'open-loop requires independent power monitoring',flush=True)
+    policy[sn]=row
+
+
+def up(force=None):
+    if PARK.exists():
+        return start_cluster(force)
+    with pause_pollers():
+        return start_cluster(force)
+
+
+def start_cluster(force=None):
+    cards, mode = discover()
+    args = module_args(cards,mode,force)
+    if STATE.exists() and not force:
+        state = json.loads(STATE.read_text())
+        require(state.get('ready') and state['mode']==mode and list(state['drivers'])==[d.name for d in cards],
+                'partial start or topology change; run down first')
+        wait_ready(cards,mode)
+        for d in cards:
+            save(d)
+        return
+    require(not (MODULES/'nvidia_rs').exists(), 'unmanaged nvidia_rs already loaded')
+    require((FW/'580.178.04/gv100.fw').is_file(), 'missing gv100.fw')
+    params = sp.check_output(['modinfo','-p','nvidia_rs'],text=True)
+    require(all(re.search('(?m)^'+arg.split('=')[0]+':',params) for arg in args), 'wrong nvidia_rs module')
+    if mode=='hybrid' and not (MODULES/'nvidia').exists():
+        call('modprobe','nvidia')
+    call('udevadm','settle','--timeout=30')
+    require(discover()==(cards,mode),'PCI topology changed before detach')
+    if (MODULES/'nvidia').exists():
+        require(text(MODULES/'nvidia/version')=='580.178.04', 'requires matching NVIDIA 580.178.04')
+    parked=PARK.exists()
+    if parked:
+        state=json.loads(PARK.read_text())
+        require(mode==state['mode']=='hybrid' and list(state['drivers'])==[d.name for d in cards]
+                and not state['loading'] and not state['ready'],'parked topology changed')
+        require(all(not driver(d) and text(d/'driver_override')=='nvidia_rs' for d in cards),'lost PCI reservation')
+        idle([d/'resource0' for d in cards])
+        os.replace(PARK,STATE)
+    else:
+        state = dict(drivers={d.name:preflight(d) for d in cards},mode=mode,uvm=False,removed=[],loading=False,ready=False)
+        record(state)
+    try:
+        for d in ([] if parked else cards):
+            require(preflight(d)==state['drivers'][d.name], 'binding changed')
+            (d/'driver_override').write_text('nvidia_rs')
+            if state['drivers'][d.name]:
+                (d/'driver/unbind').write_text(d.name)
+            require(not driver(d), f'{d.name}: detach failed')
+        if mode=='dedicated':
+            for name in ('nvidia_uvm','nvidia_drm','nvidia_modeset','nvidia'):
+                if (MODULES/name).exists():
+                    require(discover()==(cards,mode), 'new GPU appeared')
+                    state['removed'].append(name)
+                    record(state)
+                    call('rmmod',name)
+        require(discover()==(cards,mode),'PCI topology changed during detach')
+        print('Zebra V100:',mode,len(cards),'GPU; first calibration may take minutes per GPU',flush=True)
+        state['loading']=True
+        record(state)
+        original=profiles()
+        policy=original.copy()
+        expected={}
+        while True:
+            since=time.time()
+            call('modprobe','nvidia_rs',*args)
+            call('udevadm','settle','--timeout=30')
+            seen=set()
+            failed=[]
+            for d in cards:
+                if driver(d)!='nvidia_rs':
+                    failed.append(d)
+                    continue
+                sn=save(d)
+                require(sn not in seen and expected.setdefault(d,sn)==sn,'duplicate or changed serial')
+                seen.add(sn)
+            if failed:
+                call('journalctl','--sync')
+                log=sp.check_output(['journalctl','-k','-o','cat','--no-pager','--since=@%.6f'%since],text=True)
+                for d in failed:
+                    ids=re.findall(r'(?m)^nvidia_rs '+re.escape(d.name)+r': Zebra V100 calibration I/O failure serial=([A-Za-z0-9_-]+)$',log)
+                    require(len(ids)==1 and ids[0] not in seen and expected.setdefault(d,ids[0])==ids[0],
+                            'unattributed probe failure: '+d.name)
+                    candidate(d,ids[0],policy)
+            else:
+                require(force in (None,'*') or force in seen,'serial not found')
+                wait_ready(cards,mode)
+                stamp=json.dumps(dict(version=VERSION,policy=policy,maps={
+                    sn:hashlib.sha256(read_map(MAPS/f'zebra-{sn}.zmap')).hexdigest() for sn in seen}),sort_keys=True)
+                if not force and text(QUALIFIED)==stamp and all(info(d)[1]=='CACHED' for d in cards):
+                    break
+                bad=qualify(cards,mode)
+                if bad is None:
+                    require(original==profiles(),'profile changed during qualification')
+                    if policy!=original:
+                        PROFILES.parent.mkdir(mode=0o700,exist_ok=True)
+                        additions=''.join(sn+' '+' '.join(k+'='+v for k,v in sorted(policy[sn].items()))+'\n'
+                                          for sn in sorted(policy.keys()-original.keys()))
+                        atomic(PROFILES,(text(PROFILES)+'\n'+additions).lstrip().encode())
+                    atomic(QUALIFIED,stamp.encode())
+                    break
+                candidate(bad,expected[bad],policy)
+            # Never change PMGR on a running board. A fresh probe applies the
+            # candidate before first open; no forced removal or stock rebind.
+            detach(cards)
+            require(discover()==(cards,mode) and all(not driver(d) for d in cards),'binding changed on retry')
+            args=module_args(cards,mode,None,policy)
+        if mode=='dedicated':
+            uvm=DEV/'nvidia-uvm'
+            if not uvm.exists():
+                require(not uvm.is_symlink(),'stale UVM link')
+                state['uvm']=True
+                record(state)
+                uvm.symlink_to('nvidia-rs-uvm')
+            require(uvm.stat().st_rdev==(DEV/'nvidia-rs-uvm').stat().st_rdev,'foreign UVM')
+        state['ready']=True
+        record(state)
+    except BaseException:
+        down()
+        raise
+    status()
+
+
+def launch(cmd):
+    require(cmd,'run requires a command')
+    cards, mode = discover()
+    require(1 <= len(cards) <= MAX_GPUS, 'need 1..16 eligible GV100 cards')
+    if mode=='hybrid' and os.geteuid():
+        command=shutil.which(cmd[0]) or cmd[0]
+        os.execvp('sudo',['sudo','--','/usr/local/bin/zebra-v100','run','--',command,*cmd[1:]])
+    with LOCK.open('rb') as lock:
+        fcntl.flock(lock,fcntl.LOCK_SH|fcntl.LOCK_NB)
+        require(discover()==(cards,mode),'PCI topology changed')
+        os.set_inheritable(lock.fileno(),True)
+        found = minors(cards)
+        if mode=='dedicated':
+            # nvidia_rs itself creates the /sys/module/nvidia compatibility link.
+            require((DEV/'nvidiactl').is_char_device() and (MODULES/'nvidia').resolve()==(MODULES/'nvidia_rs').resolve(),
+                    'not dedicated')
+            os.execvp(cmd[0],cmd)
+        args=['/usr/bin/python3','-I',LAUNCHER]
+        if int(os.environ.get('SUDO_UID','0')):
+            import pwd
+            owner=pwd.getpwuid(int(os.environ['SUDO_UID']))
+            os.environ.update(HOME=owner.pw_dir,LOGNAME=owner.pw_name,USER=owner.pw_name)
+            args+=['--user',os.environ['SUDO_UID']+':'+os.environ['SUDO_GID']]
+        for bdf,(idx,node) in sorted(found.items(),key=lambda x:x[1][0]):
+            args+=['--gpu-node',f'{idx}={node}','--bdf',f'{idx}={bdf}']
+        os.execv(args[0],args+['--',*cmd])
+
+
+def main(argv):
+    if Path(sys.argv[0]).name == 'zebra-v100-inspector':
+        argv = ['gui', *argv]
+    p=argparse.ArgumentParser(prog='zebra-v100',description=__doc__)
+    p.add_argument('--version',action='version',version=VERSION)
+    sub=p.add_subparsers(dest='cmd',required=True)
+    doctor['arguments'](sub.add_parser('doctor',help='read-only Linux preflight (no driver required)'))
+    doctor['arguments'](sub.add_parser('info', help='read-only Inspector summary for all GV100 cards'))
+    sub.add_parser('gui', help='local Zebra V100 Inspector').add_argument('--sysroot', type=Path, default=Path('/'))
+    sub.add_parser('status',help='show topology, live GiB, exclusions and telemetry').add_argument('--dry-run',action='store_true')
+    sub.add_parser('up',help='bind idle cards and save new passports (sudo)')
+    sub.add_parser('down',help='release the cluster and restore initial PCI drivers (sudo)').add_argument(
+        '--park',action='store_true',help='hybrid service stop: keep GV100 unbound until up or explicit down')
+    sub.add_parser('run',help='run COMMAND [ARGS...] on the V100 cluster').add_argument('command',nargs=argparse.REMAINDER)
+    sub.add_parser('smi',help='forward ARGS to nvidia-smi on V100 cards')
+    q=sub.add_parser('calibrate',help='force deep scan: --serial SN or --all (sudo)').add_mutually_exclusive_group(required=True)
+    q.add_argument('--all',action='store_true'); q.add_argument('--serial')
+    profiles_cmd=sub.add_parser('profile',help='OBD overrides for the next load (sudo)').add_subparsers(dest='operation',required=True)
+    profiles_cmd.add_parser('list')
+    profiles_cmd.add_parser('clear').add_argument('serial')
+    edit=profiles_cmd.add_parser('set',help='replace row: SERIAL [no_pmgr=1] [xbar_ndiv=74..163]')
+    edit.add_argument('serial'); edit.add_argument('fields',nargs='+')
+    z=sub.add_parser('zmap',help='list, verify, merge, pack or unpack v1/v2 passports').add_subparsers(dest='operation',required=True)
+    z.add_parser('list')
+    q=z.add_parser('merge',help='OR two matching passports into a new v2 file')
+    for name in ('input','second','output'):
+        q.add_argument(name,type=Path)
+    for op in ('pack','unpack','verify'):
+        q=z.add_parser(op)
+        q.add_argument('input',type=Path)
+        q.add_argument('--serial',required=op=='pack')
+        if op!='verify':
+            q.add_argument('output',type=Path)
+        if op=='pack':
+            q.add_argument('--sha256'); q.add_argument('--version',type=int,choices=(1,2),default=2)
+        if op=='verify':
+            q.add_argument('--serial-only',action='store_true')
+    if argv[:1] in (['run'],['smi']) and argv not in (['run','--help'],['run','-h']):
+        cmd=argv[2:] if argv[1:2]==['--'] else argv[1:]
+        return launch((['nvidia-smi'] if argv[0]=='smi' else [])+cmd)
+    a=p.parse_args(argv)
+    if a.cmd in ('info', 'gui'):
+        inspector = runpy.run_path(str(LIB/'zebra_inspector.py'))
+        return inspector['run'](a)
+    if a.cmd=='doctor':
+        return doctor['run'](a)
+    if a.cmd=='zmap':
+        return zmap(a)
+    if a.cmd=='status':
+        return status(a.dry_run)
+    require(sys.platform=='linux' and not os.geteuid(),'requires Linux and sudo')
+    os.environ['PATH']='/usr/sbin:/usr/bin:/sbin:/bin'
+    with LOCK.open('ab') as lock:
+        os.fchmod(lock.fileno(),0o644)
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        if a.cmd=='down':
+            return down(a.park)
+        if a.cmd=='profile':
+            return profile(a)
+        if a.cmd=='calibrate':
+            if not a.all:
+                serial(a.serial)
+                if STATE.exists():
+                    require(a.serial in [info(d)[0] for d in discover()[0]], 'serial not found')
+            down()
+            return up('*' if a.all else a.serial)
+        up()
+
+
+if __name__=='__main__':
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except (ValueError, OSError, KeyError, sp.CalledProcessError, struct.error) as error:
+        sys.exit(f'Zebra V100: {error}')

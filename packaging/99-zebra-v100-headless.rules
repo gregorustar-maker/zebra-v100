@@ -1,0 +1,3 @@
+# Only NVIDIA GV100 3D controllers. Never take a VGA/Quadro display off its seat.
+SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x0302*", ATTR{device}=="0x1db1|0x1db3|0x1db4|0x1db5|0x1db6|0x1db7|0x1db8|0x1df6", ENV{ID_SEAT}="seat-zebra", TAG-="seat", TAG-="uaccess"
+SUBSYSTEM=="drm", SUBSYSTEMS=="pci", ATTRS{vendor}=="0x10de", ATTRS{class}=="0x0302*", ATTRS{device}=="0x1db1|0x1db3|0x1db4|0x1db5|0x1db6|0x1db7|0x1db8|0x1df6", TAG+="mutter-device-ignore", ENV{ID_SEAT}="seat-zebra", TAG-="seat", TAG-="master-of-seat", TAG-="uaccess", OWNER="root", GROUP="root", MODE="0660"

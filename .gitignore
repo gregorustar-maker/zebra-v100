@@ -1,0 +1,15 @@
+# Build products
+target/
+*.ko
+*.o
+*.mod*
+*.cmd
+
+# Local installer, firmware and board maps
+*.run
+*.fw
+*.zmap
+
+# Local caches
+__pycache__/
+.DS_Store

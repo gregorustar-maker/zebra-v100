@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Zebra V100 Inspector
+Comment=GV100 identification, sensors and memory quarantine
+Exec=/usr/local/bin/zebra-v100 gui
+Icon=utilities-system-monitor
+Terminal=false
+Categories=System;Monitor;HardwareSettings;

@@ -1,0 +1,45 @@
+name: Field Report or Bug / Полевой отчёт или ошибка
+description: "Report a failure or describe field behavior. / Сообщите о сбое или работе на вашем стенде."
+title: "[Field] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Issues are **public**. Remove private hostnames, IP addresses, usernames, serials, ECIDs and secrets from text and screenshots. Share only relevant excerpts. Do not repeat an unsafe failure to collect logs.
+
+        Обращения **публичны**. Удалите имена хостов, IP-адреса, логины, серийные номера, ECID и секреты из текста и снимков. Нужны только относящиеся к делу строки. Не воспроизводите опасный сбой ради журналов.
+  - type: textarea
+    id: symptom
+    attributes:
+      label: Symptom or observation / Симптом или наблюдение
+      description: "What did you run? Expected vs actual result, stage, frequency, any Xid. / Что запускали? Ожидаемый и фактический результат, этап, повторяемость, коды Xid."
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: OS, kernel & versions / ОС, ядро и версии
+      description: "Distribution, uname -r, Zebra and NVIDIA versions, dedicated or hybrid. / Дистрибутив, uname -r, версии Zebra и NVIDIA, режим dedicated или hybrid."
+    validations:
+      required: true
+  - type: input
+    id: board
+    attributes:
+      label: Board model & configuration / Модель платы и конфигурация
+      description: "SKU, quantity, adapter, profile, cache HIT/MISS if known. / Модель, количество, переходник, профиль, HIT/MISS при наличии."
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: zebra-v100 doctor
+      description: "Paste sanitized output, or explain why unavailable. / Вставьте очищенный вывод или укажите, почему он недоступен."
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: kernel-log
+    attributes:
+      label: journalctl -k excerpt / Выдержка из journalctl -k
+      description: "Select lines around the event, not the full boot log. Remove hostnames and IPs. / Выберите строки вокруг события, а не весь журнал загрузки. Удалите имена хостов и IP."
+      render: text
