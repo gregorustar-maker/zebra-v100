@@ -154,8 +154,8 @@ llama-bench Qwen3-30B-A3B-Instruct-2507-Q5_K_M.gguf -ngl 99 -sm layer -ts 1/1/1/
 Run line by line. **Stop if any step fails**; compare with a trusted digest before extraction. A checksum from the same source detects a bad download, not a compromised source. Review the dry run before `sudo`. / Выполняйте построчно. **При любой ошибке остановитесь.** До распаковки сверьтесь с доверенным хешем. Сумма из того же источника выявляет ошибку скачивания, но не компрометацию источника. До `sudo` изучите план.
 
 ```sh
-curl -fLO https://github.com/gregorustar-maker/zebra-v100/raw/v1.1.0/releases/zebra-v100-1.1.0-linux-x86_64.tar.gz
-curl -fLO https://github.com/gregorustar-maker/zebra-v100/raw/v1.1.0/releases/SHA256SUMS
+curl -fLO https://github.com/gregorustar-maker/zebra-v100/releases/download/v1.1.0/zebra-v100-1.1.0-linux-x86_64.tar.gz
+curl -fLO https://github.com/gregorustar-maker/zebra-v100/releases/download/v1.1.0/SHA256SUMS
 sha256sum -c SHA256SUMS
 tar xzf zebra-v100-1.1.0-linux-x86_64.tar.gz
 cd zebra-v100-1.1.0
