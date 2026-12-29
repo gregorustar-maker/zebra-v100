@@ -12,7 +12,9 @@
 
 ## Простыми словами: зачем это нужно и как работает
 
-На вторичном рынке за копейки продаются тысячи серверных видеокарт **Tesla V100 (на 16 и 32 ГБ)**, списанных из дата-центров как «мёртвые». У большинства таких карт абсолютно живой графический чип, исправны тензорные ядра и скоростная шина NVLink, но **повреждён один участок видеопамяти HBM2**.
+На вторичном рынке за копейки продаются тысячи серверных видеокарт **Tesla V100**, списанных из дата-центров как «мёртвые». У большинства таких карт абсолютно живой графический чип, исправны тензорные ядра и скоростная шина NVLink, но **повреждён один участок видеопамяти HBM2**.
+
+**Драйвер подходит для любых модификаций Tesla V100:** на **16 ГБ и 32 ГБ**, обычных **PCIe**, серверных **SXM2** (включая переходники `SXM2 → PCIe`) и **FHHL** — как для **одной карты** в обычном домашнем компьютере, так и для сборок из нескольких карт (до 16 штук, в том числе вперемешку 16 и 32 ГБ).
 
 **Почему на стандартном драйвере NVIDIA такая карта превращается в кирпич?**
 Внутри каждой V100 с завода зашит крошечный «чёрный список» всего на **64 битые ячейки**. Проблема в том, что память HBM2 устроена полосами — прямо как окрас у зебры: когда выходит из строя хотя бы одна дорожка памяти, ошибки рассыпаются сразу на **сотни тысяч мелких кусочков по 4 килобайта** по всему объёму. Заводской список на 64 записи мгновенно забивается под завязку, после чего обычный драйвер NVIDIA просто отказывается запускать карту целиком (`RmInitAdapter failed`) или роняет любую программу при обращении к памяти. Из-за потери 2–4 гигабайт пропадает вся 32-гигабайтная видеокарта.
@@ -32,7 +34,9 @@
 
 ## In Plain English: What Zebra Does & How It Saves "Dead" V100s
 
-Thousands of retired **Tesla V100 (16 GB & 32 GB)** server GPUs sit on the used market for cheap, written off as "broken." On most of these boards, the GPU silicon, Tensor Cores, and NVLink 2.0 work fine — they just have **a damaged stripe in their HBM2 memory**.
+Thousands of retired **Tesla V100** server GPUs sit on the used market for cheap, written off as "broken." On most of these boards, the GPU silicon, Tensor Cores, and NVLink 2.0 work fine — they just have **a damaged stripe in their HBM2 memory**.
+
+**Works with any Tesla V100 variant:** **16 GB and 32 GB**, standard **PCIe**, **SXM2** (including `SXM2-to-PCIe` adapters), and **FHHL** — whether you have a **single card** in a desktop PC or a multi-GPU rig (up to 16 cards, including mixed 16/32 GB setups).
 
 **Why does the stock NVIDIA driver give up on them?**
 Every V100 has a tiny built-in factory blacklist (`InfoROM PBL`) that can hold only **64 bad memory pages**. Because HBM2 interleaves memory addresses across channels like stripes on a zebra, one faulty lane scatters **hundreds of thousands of tiny 4 KB bad spots** across the card. That 64-slot hardware list fills up instantly — and the stock NVIDIA driver either refuses to start the board at all (`RmInitAdapter failed`) or crashes as soon as an app hits a bad address. Losing 2–4 GB of memory bricks the entire 32 GB card.
