@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 D = runpy.run_path(str(Path(__file__).resolve().with_name('zebra_doctor.py')))
-TITLE = 'Zebra V100 Inspector v1.1.0'
+TITLE = 'Zebra V100 Inspector v1.1.1'
 TABS = ('Adapter (Адаптер)', 'Sensors 1 Hz (Датчики)', 'Host & Bus (Шина и BAR)',
         'Quarantine Log (Журнал карантина)')
 GROUPS = ('GPU & Identification', 'HBM2 Memory & Page Map (.zmap v2)',
@@ -92,6 +92,14 @@ def sensors(fs, dev, metrics) -> dict:
 
 
 def adapter(fs, dev, chip, mode, checks):
+    loss = next((r['reason'] for r in checks if r.get('pcie_state') == 'PCIE_LINK_DOWN'), None)
+    if loss:
+        # Construct the normal schema without reading telemetry on a failed path.
+        class Offline:
+            def text(self, path): return ''
+            def target(self, path): return ''
+            def entries(self, *args): return []
+        fs = Offline()
     module = Path('sys/module/nvidia_rs')
     def param(name):
         return fs.text(module/'parameters'/name)
@@ -173,9 +181,12 @@ def adapter(fs, dev, chip, mode, checks):
         ('NO_PMGR_OPEN_LOOP', metrics.get('open_loop') == 1), ('XBAR_CAP', s['xbar_cap_ndiv']),
         ('HBM_STEPDOWN', rescue or metrics.get('hbm_steps', 0) > 0),
         ('NVLINK_MASK', disabled | failed)) if enabled]
+    if loss:
+        memory['status'] = 'PCIE_LINK_DOWN'
+        flags.append('PCIE_LINK_DOWN')
     return dict(bdf=dev.name, model=model, chip='GV100', pci_id='10de:'+chip, mode=mode,
                 board_id=sn, id_source=('Silicon Fuse ECID' if ecid else 'InfoROM OBD') if sn else None,
-                vbios=vbios, driver=owner or None, driver_version=driver, bus='PCIe '+' @ '.join(links),
+                vbios=vbios, driver=owner or None, driver_version=driver, bus='PCIE_LINK_DOWN: '+loss if loss else 'PCIe '+' @ '.join(links),
                 switches=switches, memory=memory, sensors=s, nvlink=ports, nvlink_failed_mask=failed,
                 flags=flags, bus_checks=checks)
 
@@ -196,7 +207,7 @@ def collect(sysroot='/') -> dict:
         checks = [r for r in report['checks'] if r['bdf'] == bdf and r['check'] in
                   ('BAR0', 'BAR1', 'rom', 'link', 'acs', 'driver', 'headless')]
         cards.append(adapter(fs, dev, chip, mode, checks))
-    return dict(version='1.1.0', host=report['dmi'], other_nvidia=report['other_nvidia'],
+    return dict(version='1.1.1', host=report['dmi'], other_nvidia=report['other_nvidia'],
                 host_checks=[r for r in report['checks'] if not r['bdf']], gpus=cards)
 
 

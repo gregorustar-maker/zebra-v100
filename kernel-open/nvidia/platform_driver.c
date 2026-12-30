@@ -1453,6 +1453,7 @@ static int nv_rs_platform_wait_bar2_bind_raw(struct nv_rs_platform_gpu *g)
         return -ERANGE;
     for (i = 0; i < NV_RS_PBUS_BIND_POLL_LIMIT; i++) {
         u32 status = readl((const volatile char __iomem *)g->bar0 + NV_RS_PBUS_BIND_STATUS_OFF);
+        if (status == ~0U) return -ENODEV;
         if ((status & NV_RS_PBUS_BIND_STATUS_BAR2_MASK) == 0U)
             return 0;
         usleep_range(10U, 20U);
@@ -1472,6 +1473,7 @@ static int nv_rs_platform_unbind_bar2(struct nv_rs_platform_gpu *g)
         return -ERANGE;
 
     val = readl((const volatile char __iomem *)g->bar0 + NV_RS_PBUS_BAR2_BLOCK_OFF);
+    if (val == ~0U) return -ENODEV;
     writel(val & ~NV_RS_PBUS_BAR2_BLOCK_MODE_BIT,
            (volatile char __iomem *)g->bar0 + NV_RS_PBUS_BAR2_BLOCK_OFF);
     err = nv_rs_platform_wait_bar2_bind_raw(g);

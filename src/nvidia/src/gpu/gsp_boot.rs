@@ -1136,6 +1136,7 @@ pub fn execute_sec2_booter_load<R: crate::gpu::registers::RegisterIo>(
         for _ in 0..limit {
             if (regs
                 .read32(NV_PSEC_FALCON_DMATRFCMD)
+                .and_then(super::bar0_poll::status_word)
                 .map_err(|_| ERR_GENERIC)?
                 & 0x2)
                 != 0
@@ -1163,6 +1164,7 @@ pub fn execute_sec2_booter_load<R: crate::gpu::registers::RegisterIo>(
         for _ in 0..limit {
             if (regs
                 .read32(NV_PSEC_FALCON_DMATRFCMD)
+                .and_then(super::bar0_poll::status_word)
                 .map_err(|_| ERR_GENERIC)?
                 & 0x2)
                 != 0
@@ -1192,6 +1194,9 @@ pub fn execute_sec2_booter_load<R: crate::gpu::registers::RegisterIo>(
         let cpuctl = regs
             .read32(NV_PSEC_FALCON_CPUCTL)
             .map_err(|_| ERR_GENERIC)?;
+        if cpuctl == u32::MAX {
+            return Err(ERR_GENERIC);
+        }
         if (cpuctl & 0x10) != 0 {
             let mbox0 = regs
                 .read32(NV_PSEC_FALCON_MAILBOX0)
@@ -2100,7 +2105,10 @@ pub fn reset_gsp_falcon_gh100(
 ) -> Result<(), nv_rs_abi::NvStatus> {
     for _ in 0..GSP_PRE_RESET_POLL_ITERS {
         let hwcfg2 = io.read32(riscv_reg::NV_PGSP_FALCON_HWCFG2)?;
-        if hwcfg2 == u32::MAX || (hwcfg2 & riscv_reg::FALCON_HWCFG2_RESET_READY) != 0 {
+        if hwcfg2 == u32::MAX {
+            return Err(NV_ERR_TIMEOUT);
+        }
+        if (hwcfg2 & riscv_reg::FALCON_HWCFG2_RESET_READY) != 0 {
             break;
         }
     }

@@ -825,6 +825,17 @@ static void nv_rs_uvm_unmap_cpu_dma(void *cpu_ptr)
     }
 }
 
+extern bool nv_rs_uvm_dma_has_dev(void *dev);
+bool nv_rs_uvm_has_device_mappings(struct device *dev);
+bool nv_rs_uvm_has_device_mappings(struct device *dev)
+{
+    bool active;
+    mutex_lock(&nv_rs_uvm_cpu_dma_lock);
+    active = nv_rs_uvm_dma_has_dev(dev);
+    mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
+    return active;
+}
+
 void nv_rs_uvm_unmap_gpu_dev(struct device *dev)
 {
     struct nv_rs_uvm_cpu_dma_record records[16] = {};

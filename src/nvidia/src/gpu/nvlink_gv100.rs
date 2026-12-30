@@ -525,7 +525,11 @@ pub fn wait_link_state<R: RegisterIo, D: FnMut(u32)>(
     }
     let iters = timeout_ms.saturating_mul(10).max(1);
     for _ in 0..iters {
-        if link_state(regs, link) == target {
+        let word = link_state(regs, link);
+        if word == 0xff {
+            return false;
+        }
+        if word == target {
             return true;
         }
         delay_us(100);
@@ -822,7 +826,11 @@ pub fn switch_refclk<R: RegisterIo, D: FnMut(u32)>(regs: &mut R, ports: u8, mut 
             if (pending & (1 << link)) != 0 {
                 let sts_reg =
                     PTRIM_SYS_NVLINK_LINK_CLK_BASE + link * PTRIM_SYS_NVLINK_LINK_CLK_STRIDE + 4;
-                if (rd(regs, sts_reg) & 0x20) == 0 {
+                let sts = rd(regs, sts_reg);
+                if !valid_word(sts) {
+                    return;
+                }
+                if (sts & 0x20) == 0 {
                     pending &= !(1 << link);
                 }
             }
@@ -1009,6 +1017,9 @@ fn boot_ports<R: RegisterIo, D: FnMut(u32)>(
     //    (+0x10 = 0xf2) BEFORE starting MINION (`_nv028391rm` / `kflcnSetupHal`): MINION
     //    caches `FALCON_RM` at boot time to identify GV100 (`0x140000a1`) for UPHY/PLL ops.
     let pmc_boot0 = rd(regs, 0x0000_0000);
+    if !valid_word(pmc_boot0) {
+        return (false, pmc_boot0);
+    }
     wr(regs, MINION_BASE + FLCN_RM, pmc_boot0);
     wr(regs, MINION_BASE + FLCN_IRQMSET, 0xf2);
     wr(regs, MINION_BASE + FLCN_DMACTL, 0);
@@ -1019,6 +1030,9 @@ fn boot_ports<R: RegisterIo, D: FnMut(u32)>(
     let mut last_st = 0u32;
     for _ in 0..1000u32 {
         last_st = rd(regs, MINION_STATUS);
+        if !valid_word(last_st) {
+            return (false, last_st);
+        }
         if (last_st & 0xff) == MINION_STATUS_BOOT {
             init_ports(regs, ports, &mut delay_us);
             return (true, last_st);
@@ -1057,7 +1071,11 @@ pub fn wait_rxcal_done<R: RegisterIo, D: FnMut(u32)>(
     }
     let iters = timeout_ms.saturating_mul(10).max(1);
     for _ in 0..iters {
-        if rxcal_done(regs, link) {
+        let raw = rd(regs, dlpl_base(link) + DLPL_RXCAL_STATUS);
+        if !valid_word(raw) {
+            return false;
+        }
+        if raw & 4 != 0 {
             return true;
         }
         delay_us(100);
@@ -1200,7 +1218,11 @@ pub fn read_discovery_token<R: RegisterIo, D: FnMut(u32)>(
     // `_nv038383rm` polls until bit 24 (`0x0100_0000` = DONE) is SET.
     let mut done = false;
     for _ in 0..1000u32 {
-        if (rd(regs, base + DLPL_RX_AN0_CTRL) & 0x0100_0000) != 0 {
+        let rx = rd(regs, base + DLPL_RX_AN0_CTRL);
+        if !valid_word(rx) {
+            return None;
+        }
+        if rx & 0x0100_0000 != 0 {
             done = true;
             break;
         }
@@ -1214,6 +1236,9 @@ pub fn read_discovery_token<R: RegisterIo, D: FnMut(u32)>(
     let token = (u64::from(hi) << 32) | u64::from(lo);
     // Clear RX AN0 packet buffer (matching `_nv038383rm`).
     let ctrl2 = rd(regs, base + DLPL_RX_AN0_CTRL);
+    if !valid_word(ctrl2) || token == u64::MAX {
+        return None;
+    }
     if (ctrl2 & 0x8) != 0 {
         wr(regs, base + DLPL_RX_AN0_DATA0, 0);
         wr(regs, base + DLPL_RX_AN0_DATA1, 0);
@@ -1222,11 +1247,20 @@ pub fn read_discovery_token<R: RegisterIo, D: FnMut(u32)>(
             base + DLPL_RX_AN0_CTRL,
             (ctrl2 & 0xffff_80f8) | 0x0100_0102,
         );
+        let mut cleared = false;
         for _ in 0..1000u32 {
-            if (rd(regs, base + DLPL_RX_AN0_CTRL) & 0x0100_0000) != 0 {
+            let rx = rd(regs, base + DLPL_RX_AN0_CTRL);
+            if !valid_word(rx) {
+                return None;
+            }
+            if rx & 0x0100_0000 != 0 {
+                cleared = true;
                 break;
             }
             delay_us(10);
+        }
+        if !cleared {
+            return None;
         }
     }
     if token == 0 {
@@ -1924,6 +1958,15 @@ mod tests {
                 dlcmd_count: 0,
             }
         }
+    }
+
+    #[test]
+    fn surprise_down_nvlink_rxcal_does_not_delay() {
+        let mut io = MockRegs::new();
+        io.rxcal[0] = u32::MAX;
+        assert!(!wait_rxcal_done(&mut io, 0, u32::MAX, |_| panic!(
+            "lost link"
+        )));
     }
 
     impl RegisterIo for MockRegs {

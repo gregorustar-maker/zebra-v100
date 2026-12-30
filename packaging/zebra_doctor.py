@@ -161,6 +161,31 @@ def generation(speed):
         return {2.5: 1, 5: 2, 8: 3, 16: 4, 32: 5, 64: 6, 128: 7}.get(float(match[1]))
 
 
+VERSION = '1.1.1'
+
+
+def link_loss(fs, dev):
+    """Return positive evidence only; never confuse missing width with zero."""
+    try:
+        dev = fs.resolve(dev)
+    except (OSError, ValueError, RuntimeError):
+        return None
+    for node in reversed((dev, *dev.parents)):
+        if not BDF.fullmatch(node.name) or not node.is_relative_to(fs.root):
+            continue
+        if (fs.text(node/'power_state').startswith('D3') or
+                fs.text(node/'power/runtime_status') in ('suspended', 'suspending', 'resuming')):
+            return None
+        width = fs.text(node/'current_link_width').lower()
+        if width in ('0', 'x0', 'width x0'):
+            return f'{node.name} Width x0'
+        if (width in ('0xffffffff', '4294967295') or
+                fs.read(node/'config', 4) == bytes([255])*4 or
+                fs.text(node/'device').lower() == '0xffffffff'):
+            return f'{node.name} PCI config 0xffffffff'
+    return None
+
+
 def check_path(fs, dev, add):
     for node in (dev, *dev.parents):
         if node == fs.root:
@@ -342,6 +367,11 @@ def diagnose(sysroot='/') -> dict:
             add(check, status, message, path.name)
 
         report('gpu', 'PASS', f'GV100 {model} (10de:{chip})')
+        loss = link_loss(fs, dev)
+        if loss:
+            report('link', 'FAIL', 'PCIE_LINK_DOWN: '+loss+'; check power, slot and upstream port.')
+            checks[-1].update(pcie_state='PCIE_LINK_DOWN', reason=loss)
+            continue
         check_bars(fs, dev, model, bios_hint(dmi), report)
         check_path(fs, dev, report)
         check_thermal(fs, dev, model, report)
@@ -354,7 +384,7 @@ def diagnose(sysroot='/') -> dict:
         add('hybrid', 'PASS', 'Other NVIDIA display functions: '+', '.join(other)+'; hybrid namespace required.')
     check_iommu(fs, cards, add)
     status = max((item['status'] for item in checks), key=LEVELS.index)
-    return dict(status=status, dmi=dmi, gpus=[d.name for d in cards], other_nvidia=other, checks=checks)
+    return dict(version=VERSION, status=status, dmi=dmi, gpus=[d.name for d in cards], other_nvidia=other, checks=checks)
 
 
 def arguments(parser):

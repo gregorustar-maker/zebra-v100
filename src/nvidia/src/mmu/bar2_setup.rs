@@ -662,7 +662,11 @@ fn wait_for_bind<I: Io>(io: &mut I, checked: bool) -> Result<(), Error> {
     io.write_combine_flush();
     io.timeout_start(Wait::Bind);
     let mut last = NvStatus::OK;
+    let mut polls = crate::gpu::bar0_poll::HostBudget::new();
     loop {
+        if !polls.take() {
+            return Err(Error::Timeout(Wait::Bind));
+        }
         let word = read_bind_register(io, BIND_STATUS, checked)?;
         if word & BAR2_BIND_BUSY == 0 {
             return Ok(());
@@ -679,7 +683,11 @@ fn flush_register<I: Io>(io: &mut I) -> Result<(), Error> {
     io.timeout_start(Wait::Flush);
     io.write32(FLUSH, 1).map_err(Error::Register)?;
     let mut last = NvStatus::OK;
-    while io.read32(FLUSH).map_err(Error::Register)? & 3 != 0 {
+    let mut polls = crate::gpu::bar0_poll::HostBudget::new();
+    while read_bind_register(io, FLUSH, true)? & 3 != 0 {
+        if !polls.take() {
+            return Err(Error::Timeout(Wait::Flush));
+        }
         if last == TIMEOUT {
             return Err(Error::Timeout(Wait::Flush));
         }
@@ -698,7 +706,11 @@ fn invalidate<I: Io>(io: &mut I, plan: &Plan) -> Result<(), Error> {
 /// `root`, with the caller's command word (0x80000005 for the BAR space).
 pub fn invalidate_space<I: Io>(io: &mut I, root: u64, command: u32) -> Result<(), Error> {
     io.timeout_start(Wait::InvalidateQueue);
-    while io.read32(MMU_CONTROL).map_err(Error::Register)? & 0xff_0000 == 0 {
+    let mut polls = crate::gpu::bar0_poll::HostBudget::new();
+    while read_bind_register(io, MMU_CONTROL, true)? & 0xff_0000 == 0 {
+        if !polls.take() {
+            return Err(Error::Timeout(Wait::InvalidateQueue));
+        }
         let status = io.timeout_check(Wait::InvalidateQueue);
         if status != NvStatus::OK {
             return Err(Error::Wait(Wait::InvalidateQueue, status));
@@ -710,7 +722,11 @@ pub fn invalidate_space<I: Io>(io: &mut I, root: u64, command: u32) -> Result<()
         .map_err(Error::Register)?;
     io.write32(MMU_INVALIDATE, command)
         .map_err(Error::Register)?;
-    while io.read32(MMU_CONTROL).map_err(Error::Register)? & 0x8000 == 0 {
+    let mut polls = crate::gpu::bar0_poll::HostBudget::new();
+    while read_bind_register(io, MMU_CONTROL, true)? & 0x8000 == 0 {
+        if !polls.take() {
+            return Err(Error::Timeout(Wait::InvalidateAck));
+        }
         let status = io.timeout_check(Wait::InvalidateAck);
         if status != NvStatus::OK {
             return Err(Error::Wait(Wait::InvalidateAck, status));
@@ -964,7 +980,7 @@ fn unbind_readback<I: Io>(io: &mut I, checked: bool) -> Result<u32, Error> {
 
 fn read_bind_register<I: Io>(io: &mut I, register: u32, checked: bool) -> Result<u32, Error> {
     let word = io.read32(register).map_err(Error::Register)?;
-    if checked && is_pri_error(word) {
+    if word == u32::MAX || (checked && is_pri_error(word)) {
         return Err(Error::Register(INVALID_STATE));
     }
     Ok(word)

@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-"""Zebra V100 1.1.0 • GV100 management and portable passport tools."""
+"""Zebra V100 1.1.1 • GV100 management and portable passport tools."""
 import argparse
 import contextlib
 import errno
@@ -14,9 +14,13 @@ import subprocess as sp
 import sys
 import runpy
 import time
+import tarfile
+import tempfile
+import urllib.request
+from http.client import HTTPException
 from pathlib import Path
 
-VERSION = '1.1.0'
+VERSION = '1.1.1'
 PCI = Path('/sys/bus/pci/devices')
 MODULES = Path('/sys/module')
 DEV = Path('/dev')
@@ -115,6 +119,16 @@ def sensor(d, name, scale=1):
     return '-'
 
 
+def link_loss(d):
+    return doctor['link_loss'](doctor['Snapshot']('/'), d)
+
+
+def check_links(cards):
+    for d in cards:
+        loss = link_loss(d)
+        require(not loss, f'{d.name} PCIE_LINK_DOWN: {loss}; refusing hardware changes')
+
+
 def status(dry=False):
     cards, mode = discover()
     print(f'Zebra V100 {VERSION} | {mode} | {len(cards)} GPU' + (' | dry-run, read only' if dry else ''))
@@ -122,7 +136,8 @@ def status(dry=False):
     for d in cards:
         model = MODELS[device_id(d)]
         sn = live = pct = clock = temp = '-'
-        result = driver(d) or 'unbound'
+        loss = link_loss(d)
+        result = 'PCIE_LINK_DOWN: '+loss if loss else driver(d) or 'unbound'
         if result == 'nvidia_rs' and (d/'nvidia_rs_zebra').exists():
             sn, result, n, bad, ms = info(d)
             if device_id(d) == '1db7':
@@ -316,6 +331,32 @@ def record(state):
     atomic(STATE, json.dumps(state).encode())
 
 
+def upgrade_state():
+    module = MODULES/'nvidia_rs'
+    if not module.exists():
+        return 'stopped'
+    require(STATE.is_file() and not STATE.is_symlink(), 'unmanaged nvidia_rs')
+    state = json.loads(STATE.read_text())
+    targets = list(state['drivers'])
+    require(targets and state.get('loading') and text(module/'parameters/pci_target') == ','.join(targets)
+            and (module/'parameters/v100_zebra_auto_fastcheck').exists(), 'foreign nvidia_rs')
+    if not state.get('ready'):
+        return 'defer'
+    try:
+        cards, mode = discover()
+        if [d.name for d in cards] != targets or state['mode'] != mode or any((module/'holders').iterdir()):
+            return 'defer'
+        check_links(cards)
+        minors(cards)  # Require the full set of Zebra GPU nodes, not stock desktop minors.
+        nodes = [n for n in DEV.glob('nvidia-rs*') if n.is_char_device()]
+        if not nodes:
+            return 'defer'
+        idle(nodes)
+    except (OSError, ValueError):
+        return 'defer'
+    return 'idle'
+
+
 def detach(cards):
     # First open pins DMA/IRQ leases until PCI remove, even after the last
     # userspace close. Release only this transaction's devices, never force.
@@ -331,6 +372,7 @@ def detach(cards):
                 continue
             require(eligible(d) and text(d/'driver_override')=='nvidia_rs','changed PCI ownership')
             unused()
+            check_links(cards)
             (d/'driver/unbind').write_text(d.name)
             require(not driver(d) and not (d/'nvidia_rs_zmap').exists(),'failed detach '+d.name)
         unused()
@@ -346,6 +388,11 @@ def down(park=False):
         os.replace(PARK,STATE)
     state = json.loads(STATE.read_text())
     cards = [PCI/name for name in state['drivers']]
+    failed = {d.name: reason for d in cards if (reason := link_loss(d))}
+    if failed:
+        state.update(ready=False, phase='degraded', pcie_link_down=failed)
+        record(state)
+        raise SystemExit('PCIE_LINK_DOWN: '+str(failed)+'; state retained, no unbind or reload')
     require(all(eligible(d) for d in cards), 'topology changed; inspect bindings')
     if (MODULES/'nvidia_rs').exists():
         require(state['loading'] and text(MODULES/'nvidia_rs/parameters/pci_target') == ','.join(d.name for d in cards),
@@ -419,6 +466,7 @@ def qualify(cards, mode):
 
 
 def candidate(d, sn, policy):
+    check_links([d])
     serial(sn)
     require(sn not in policy and len(policy)<MAX_GPUS, 'qualification failed; not overriding an existing profile')
     row={'xbar_ndiv':'74'}
@@ -437,6 +485,7 @@ def up(force=None):
 
 def start_cluster(force=None):
     cards, mode = discover()
+    check_links(cards)
     args = module_args(cards,mode,force)
     if STATE.exists() and not force:
         state = json.loads(STATE.read_text())
@@ -489,6 +538,7 @@ def start_cluster(force=None):
         policy=original.copy()
         expected={}
         while True:
+            check_links(cards)
             since=time.time()
             call('modprobe','nvidia_rs',*args)
             call('udevadm','settle','--timeout=30')
@@ -551,6 +601,7 @@ def start_cluster(force=None):
 def launch(cmd):
     require(cmd,'run requires a command')
     cards, mode = discover()
+    check_links(cards)
     require(1 <= len(cards) <= MAX_GPUS, 'need 1..16 eligible GV100 cards')
     if mode=='hybrid' and os.geteuid():
         command=shutil.which(cmd[0]) or cmd[0]
@@ -576,12 +627,119 @@ def launch(cmd):
         os.execv(args[0],args+['--',*cmd])
 
 
+REPO = 'gregorustar-maker/zebra-v100'
+UPDATING = '''Updating / Как обновиться
+  1.1.1+: zebra-v100 update --check     (no sudo / без sudo)
+          sudo zebra-v100 update
+  1.0.x / 1.1.0: git pull && sudo ./install.sh --yes
+  Or download and verify 1.1.1 / Или скачайте и проверьте 1.1.1:
+  (cd "$(mktemp -d)" && u=https://github.com/gregorustar-maker/zebra-v100/releases/download/v1.1.1 && f=zebra-v100-1.1.1-linux-x86_64.tar.gz && curl -fsSLO "$u/$f" && curl -fsSLO "$u/SHA256SUMS" && sha256sum -c SHA256SUMS && tar xzf "$f" && cd zebra-v100-1.1.1 && sudo ./install.sh --yes)
+  Keeps valid .zmap passports; no 8-minute rescan / Паспорта сохраняются, без перекалибровки.'''
+
+
+def semver(tag):
+    # Stable Linux releases only. Never interpolate unchecked tags into paths.
+    require(isinstance(tag, str) and re.fullmatch(r'v?(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}', tag),
+            'expected a stable vX.Y.Z tag')
+    return tuple(map(int, tag.lstrip('v').split('.')))
+
+
+def verify_archive(path, sums):
+    entries = []
+    for line in sums.decode('ascii').splitlines():
+        match = re.fullmatch(r'([a-fA-F0-9]{64}) [ *](.+)', line)
+        require(match, 'malformed SHA256SUMS')
+        if match[2] == path.name:
+            entries.append(match[1].lower())
+    require(entries == [hashlib.sha256(path.read_bytes()).hexdigest()],
+            'SHA-256 mismatch, missing or duplicate checksum: ' + path.name)
+
+
+def unpack_release(path, version):
+    # No extractall (including on Python 3.9). Only create package aliases
+    # after extracting every regular file; never follow links while writing.
+    root = path.parent / ('zebra-v100-' + version)
+    root.mkdir(mode=0o700)
+    aliases = {'install.sh': 'packaging/install.sh', 'uninstall.sh': 'packaging/uninstall.sh',
+               'dkms.conf': 'packaging/dkms.conf', 'zebra-v100': 'packaging/bin/zebra-v100',
+               'zebra-v100-inspector': 'packaging/bin/zebra-v100'}
+    seen, links = set(), {}
+    size = 0
+    with tarfile.open(path, 'r:gz') as archive:
+        for item in archive:
+            parts = item.name.split('/')
+            require(parts[0] == root.name and not {'', '.', '..'}.intersection(parts)
+                    and '\\' not in item.name and item.name not in seen, 'unsafe archive path')
+            seen.add(item.name)
+            size += item.size
+            require(len(seen) <= 20000 and 0 <= item.size and size <= 512 << 20, 'oversized archive')
+            dest = root.joinpath(*parts[1:])
+            if item.isdir():
+                dest.mkdir(parents=True, exist_ok=True)
+            elif item.issym() and len(parts) == 2 and aliases.get(dest.name) == item.linkname:
+                links[dest] = item.linkname
+            else:
+                require(item.type in (tarfile.REGTYPE, tarfile.AREGTYPE) and not item.sparse,
+                        'unsafe archive member')
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with archive.extractfile(item) as src, dest.open('xb') as out:
+                    shutil.copyfileobj(src, out)
+                dest.chmod(0o755 if item.mode & 0o111 else 0o644)
+    for dest, target in links.items():
+        require((root / target).is_file(), 'missing archive link target')
+        dest.symlink_to(target)
+    require((root / 'install.sh').is_file(), 'missing installer')
+    return root
+
+
+def fetch(url, limit, timeout=5):
+    with urllib.request.urlopen(url, timeout=timeout) as response:
+        require(response.geturl().startswith('https://'), 'insecure redirect')
+        data = response.read(limit + 1)
+        require(len(data) <= limit, 'oversized GitHub response')
+        return data
+
+
+def update(a):
+    require(a.check or not os.geteuid(), 'use sudo zebra-v100 update or update --check')
+    require(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_-][A-Za-z0-9_.-]*', a.repo),
+            'expected --repo owner/name')
+    release = json.loads(fetch(f'https://api.github.com/repos/{a.repo}/releases/latest', 2 << 20))
+    require(isinstance(release, dict) and not release.get('draft') and not release.get('prerelease'),
+            'not a stable release')
+    tag = release['tag_name']
+    newer = semver(tag) > semver(VERSION)
+    version = tag.lstrip('v')
+    base = f'https://github.com/{a.repo}/releases'
+    print(f'update available: v{version} {base}/tag/{tag}' if newer else f'up to date: v{VERSION}', flush=True)
+    if a.check or not (newer or a.force):
+        return
+    name = f'zebra-v100-{version}-linux-x86_64.tar.gz'
+    # Pin both downloads to the checked tag. Checksums trust the selected publisher.
+    url = f'{base}/download/{tag}'
+    print(f'Installing v{version} from {a.repo}', flush=True)
+    with tempfile.TemporaryDirectory(prefix='zebra-update-', dir='/var/tmp') as tmp:
+        path = Path(tmp) / name
+        sums = fetch(url + '/SHA256SUMS', 65536, 30)
+        path.write_bytes(fetch(f'{url}/{name}', 128 << 20, 60))
+        verify_archive(path, sums)
+        root = unpack_release(path, version)
+        sp.run(['/bin/bash', './install.sh', '--upgrade'] + (['--yes'] if a.yes else []),
+               cwd=root, check=True, env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'HOME': '/root'})
+
+
 def main(argv):
     if Path(sys.argv[0]).name == 'zebra-v100-inspector':
         argv = ['gui', *argv]
-    p=argparse.ArgumentParser(prog='zebra-v100',description=__doc__)
+    p=argparse.ArgumentParser(prog='zebra-v100',description=__doc__, epilog=UPDATING,
+                              formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--version',action='version',version=VERSION)
     sub=p.add_subparsers(dest='cmd',required=True)
+    u=sub.add_parser('update',help='check or install a stable GitHub release', allow_abbrev=False)
+    u.add_argument('--check',action='store_true',help='check only; no root required')
+    u.add_argument('--yes',action='store_true',help='skip installer confirmation')
+    u.add_argument('--force',action='store_true',help='install even if not newer')
+    u.add_argument('--repo',default=REPO,metavar='owner/name',help='trusted code publisher (default: %(default)s)')
     doctor['arguments'](sub.add_parser('doctor',help='read-only Linux preflight (no driver required)'))
     doctor['arguments'](sub.add_parser('info', help='read-only Inspector summary for all GV100 cards'))
     sub.add_parser('gui', help='local Zebra V100 Inspector').add_argument('--sysroot', type=Path, default=Path('/'))
@@ -617,6 +775,8 @@ def main(argv):
         cmd=argv[2:] if argv[1:2]==['--'] else argv[1:]
         return launch((['nvidia-smi'] if argv[0]=='smi' else [])+cmd)
     a=p.parse_args(argv)
+    if a.cmd=='update':
+        return update(a)
     if a.cmd in ('info', 'gui'):
         inspector = runpy.run_path(str(LIB/'zebra_inspector.py'))
         return inspector['run'](a)
@@ -648,5 +808,5 @@ def main(argv):
 if __name__=='__main__':
     try:
         sys.exit(main(sys.argv[1:]))
-    except (ValueError, OSError, KeyError, sp.CalledProcessError, struct.error) as error:
+    except (ValueError, OSError, KeyError, sp.CalledProcessError, struct.error, tarfile.TarError, HTTPException, EOFError) as error:
         sys.exit(f'Zebra V100: {error}')

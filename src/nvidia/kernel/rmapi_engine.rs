@@ -3418,13 +3418,7 @@ impl LiveEngine {
         if let Some(res) = tests::mock_pci_read32(self.pci, offset) {
             return res.unwrap_or(u32::MAX);
         }
-        let mut val = 0u32;
-        if !self.pci.is_null() {
-            unsafe {
-                let _ = nv_rs_pci_read32(self.pci, offset, &mut val);
-            }
-        }
-        val
+        self.read_pci_checked(offset).unwrap_or(u32::MAX)
     }
 
     fn wr32(&self, offset: u64, val: u32) {
@@ -8621,18 +8615,7 @@ impl LiveEngine {
         }
     }
 
-    /// Reads GV100 PTIMER (`TIMER_HI_REG`/`TIMER_LO_REG`) as a monotonic 64-bit nanosecond clock.
-    fn read_ptimer_ns(&self) -> u64 {
-        for _ in 0..8 {
-            let hi1 = self.rd32(TIMER_HI_REG);
-            let lo = self.rd32(TIMER_LO_REG);
-            let hi2 = self.rd32(TIMER_HI_REG);
-            if hi1 == hi2 {
-                return (u64::from(hi1) << 32) | u64::from(lo);
-            }
-        }
-        (u64::from(self.rd32(TIMER_HI_REG)) << 32) | u64::from(self.rd32(TIMER_LO_REG))
-    }
+    // CE deadlines use the host; timestamp telemetry remains separate.
 
     /// Shared `ScrubCeHw` adapter over `LiveEngine` (with optional `RunlistOwner` for
     /// full `stop_scrub_ce_with_rc` teardown; `None` for fault/CE reset-only recovery).
@@ -8936,9 +8919,20 @@ impl LiveEngine {
         self.scrub_ce.gp_put = next_put;
 
         let sem_vram = self.scrub_ce.sem_vram;
-        // Fast non-sleeping poll for small scrubs (<= ~500 us).
+        let mut clock = crate::clock::LinuxClock;
+        let end = clock.monotonic_ns().saturating_add(u64::from(timeout_us) * 1_000);
+        // Fast phase and sleeping phase share a single host deadline.
         for iter in 0..256u32 {
-            if self.pramin_read32(sem_vram) == seq {
+            if clock.monotonic_ns() >= end { break; }
+            let sem = self.pramin_read32_checked(sem_vram);
+            if sem.is_none() || ((sem == Some(u32::MAX) || sem == Some(seq))
+                && !matches!(self.read_pri_register(0), Some(v) if v != 0))
+            {
+                self.scrub_ce.active = false;
+                self.scrub_ce.retire_pending = true;
+                return ScrubCeOutcome::RetirePending { submitted: true };
+            }
+            if sem == Some(seq) && clock.monotonic_ns() < end {
                 self.scrub_ce.timeout_reported = false;
                 return ScrubCeOutcome::Done;
             }
@@ -8946,21 +8940,26 @@ impl LiveEngine {
                 unsafe { nv_rs_os_busy_us(1) };
             }
         }
-        // Yielding poll bounded by GV100 PTIMER (`TIMER_HI`/`TIMER_LO`, ns) so `timeout_us`
-        // is honored accurately regardless of kernel HZ without starving a CPU.
-        let start_ns = self.read_ptimer_ns();
-        let timeout_ns = u64::from(timeout_us).saturating_mul(1_000);
+        // Never use a clock on the endpoint as the only deadline.
         let safety_ticks = timeout_us.div_ceil(1_000).max(10).saturating_mul(2);
         for _ in 0..safety_ticks {
+            if clock.monotonic_ns() >= end { break; }
+            // SAFETY: this is the existing sleepable phase of CE submit, with a pinned engine.
             unsafe { nv_rs_os_schedule_tick() };
-            if self.pramin_read32(sem_vram) == seq {
+            if clock.monotonic_ns() >= end { break; }
+            let sem = self.pramin_read32_checked(sem_vram);
+            if sem.is_none() || ((sem == Some(u32::MAX) || sem == Some(seq))
+                && !matches!(self.read_pri_register(0), Some(v) if v != 0))
+            {
+                self.scrub_ce.active = false;
+                self.scrub_ce.retire_pending = true;
+                return ScrubCeOutcome::RetirePending { submitted: true };
+            }
+            if sem == Some(seq) && clock.monotonic_ns() < end {
                 self.scrub_ce.timeout_reported = false;
                 return ScrubCeOutcome::Done;
             }
-            let elapsed_ns = self.read_ptimer_ns().wrapping_sub(start_ns);
-            if elapsed_ns >= timeout_ns {
-                break;
-            }
+            if clock.monotonic_ns() >= end { break; }
         }
         // Fail-closed: stop/preempt/unbind CE scrubber so timed-out work cannot zero live VRAM later.
         if !self.scrub_ce.timeout_reported {
@@ -11828,13 +11827,16 @@ impl Engine for LiveEngine {
     fn timestamp(&mut self, _gpu: u32) -> [u32; 2] {
         for _ in 0..8 {
             let hi1 = self.rd32(TIMER_HI_REG);
+            if hi1 == u32::MAX { break; }
             let lo = self.rd32(TIMER_LO_REG);
+            if lo == u32::MAX { break; }
             let hi2 = self.rd32(TIMER_HI_REG);
+            if hi2 == u32::MAX { break; }
             if hi1 == hi2 {
                 return [hi1, lo];
             }
         }
-        [self.rd32(TIMER_HI_REG), self.rd32(TIMER_LO_REG)]
+        [u32::MAX; 2]
     }
 
     fn read_ptimer_checked(&mut self, _gpu: u32) -> Result<u64, NvStatus> {

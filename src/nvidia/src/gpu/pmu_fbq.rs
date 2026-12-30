@@ -1453,7 +1453,11 @@ impl Transport {
         timeout: &mut S::Timeout,
         done: impl Fn(&Self) -> bool,
     ) -> Result<NvStatus, NvStatus> {
+        let mut polls = crate::gpu::bar0_poll::HostBudget::new();
         loop {
+            if !polls.take() {
+                return Err(crate::rmapi::status::TIMEOUT.into());
+            }
             if io.interrupt_pass()? {
                 self.pass(io, scratch)?;
             }

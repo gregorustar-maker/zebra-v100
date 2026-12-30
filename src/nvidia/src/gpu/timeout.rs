@@ -148,6 +148,7 @@ macro_rules! forward_timeout_io {
 }
 
 pub struct Token {
+    checks_left: u32,
     remaining_or_deadline: u64,
     flags: u32,
     timer_gpu: Option<GpuId>,
@@ -210,6 +211,7 @@ impl Token {
             requested_us
         };
         let mut token = Self {
+            checks_left: 8_000_000,
             remaining_or_deadline: u64::from(duration),
             flags,
             timer_gpu: None,
@@ -228,7 +230,11 @@ impl Token {
                 return Err(INVALID_STATE);
             }
             if flags & GPU_TIMER != 0 {
-                token.remaining_or_deadline = io.gpu_time_ns(selected)?.wrapping_add(ns);
+                let start = io.gpu_time_ns(selected)?;
+                if start == u64::MAX {
+                    return Err(super::stage::GPU_IS_LOST);
+                }
+                token.remaining_or_deadline = start.saturating_add(ns);
             }
         }
         Ok(token)
@@ -269,6 +275,9 @@ impl Token {
             io.gpu_delay_ns(gpu, 5000)?;
             if self.flags & GPU_TIMER != 0 {
                 let current = io.gpu_time_ns(gpu)?;
+                if current == u64::MAX {
+                    return Err(super::stage::GPU_IS_LOST);
+                }
                 if current >= self.remaining_or_deadline {
                     if self.flags & BYPASS_JOURNAL == 0 {
                         io.log_gpu_deadline(current, self.remaining_or_deadline)?;
@@ -292,6 +301,10 @@ impl Token {
         data: &Data,
         source_line: u32,
     ) -> Result<NvStatus, NvStatus> {
+        if self.checks_left == 0 {
+            return Ok(EXPIRED);
+        }
+        self.checks_left -= 1;
         if let Some(gpu) = data.gpu {
             let s = io.gpu_state(gpu)?;
             if s.reset_917 || s.reset_918 != 0 || s.reset_926 {

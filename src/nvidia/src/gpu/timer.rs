@@ -91,6 +91,7 @@ pub fn read_time_lo_ns<I: Io>(
         TIME_LO
     };
     let low = io.read32(offset).map_err(Error::Unavailable)?;
+    super::bar0_poll::status_word(low).map_err(Error::Unavailable)?;
     if low & 31 == 0 {
         return Ok(LowSample::Direct(low));
     }
@@ -123,7 +124,8 @@ pub fn read_time_ns<I: Io>(
             return Err(Error::SafetyLimit);
         }
         remaining -= 1;
-        io.read32(offset).map_err(Error::Unavailable)
+        let value = io.read32(offset).map_err(Error::Unavailable)?;
+        super::bar0_poll::status_word(value).map_err(Error::Unavailable)
     };
     // R12D starts at zero but retains the last low across rollover retries.
     let mut low = 0;

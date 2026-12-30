@@ -13,7 +13,7 @@ import runpy
 ROOT = Path(__file__).resolve().parents[1]
 stage = runpy.run_path(str(ROOT/'packaging/stage.py'))['stage']
 
-NAME='zebra-v100-1.1.0'
+NAME='zebra-v100-1.1.1'
 DIST=ROOT/'dist'
 
 
@@ -73,7 +73,11 @@ def main():
         second=NAME+'-linux-x86_64.tar.gz'
         shutil.copyfile(target,Path(tmp)/second)
         os.replace(Path(tmp)/second,DIST/second)
-        print(hashlib.sha256(target.read_bytes()).hexdigest(),target)
+        digest = hashlib.sha256(target.read_bytes()).hexdigest()
+        sums = Path(tmp)/'SHA256SUMS'
+        sums.write_text(f'{digest}  {second}\n', encoding='ascii')
+        os.replace(sums,DIST/sums.name)
+        print(digest,target)
 
 
 if __name__=='__main__':

@@ -781,15 +781,24 @@ impl<S: Services> flcn::Engine<S> for Sec2Engine {
 /// mode 0 for its end.
 fn bind_wait<S: Services>(io: &mut S, falcon: &Falcon, request: bool) -> Result<NvStatus, Error> {
     let mut timeout = io.timeout_start(0, 0)?;
+    let mut polls = crate::gpu::bar0_poll::HostBudget::new();
     loop {
+        if !polls.take() {
+            return Err(crate::rmapi::status::TIMEOUT.into());
+        }
         let done = if request {
-            let pending = flcn::rd(io, falcon, IRQSTAT)? >> 3 & 1 != 0;
-            let state = flcn::rd(io, falcon, REG_DC)? >> 12 & 7;
+            let pending =
+                crate::gpu::bar0_poll::status_word(flcn::rd(io, falcon, IRQSTAT)?)? >> 3 & 1 != 0;
+            let state =
+                crate::gpu::bar0_poll::status_word(flcn::rd(io, falcon, REG_DC)?)? >> 12 & 7;
             pending && state == 5
         } else {
-            flcn::rd(io, falcon, REG_DC)? & 0x7000 == 0
+            crate::gpu::bar0_poll::status_word(flcn::rd(io, falcon, REG_DC)?)? & 0x7000 == 0
         };
         let status = io.timeout_check(&mut timeout, BIND_CHECK_LINE)?;
+        if status != NvStatus::OK && status != flcn::TIMEOUT {
+            return Err(status.into());
+        }
         if status == flcn::TIMEOUT {
             // Read for the diagnostic.
             flcn::rd(io, falcon, REG_A4)?;
@@ -1400,7 +1409,11 @@ pub const PMU_WAIT_CHECK_LINE: u32 = 0x101;
 /// As in stock, only bit 4 counts: an all-ones word ends the PREOS wait. The release of the Devinit
 /// DMA uses `flcn::cpuctl_is_halted`, which refuses error words.
 pub fn pmu_falcon_halted<I: RegisterIo>(io: &mut I) -> Result<bool, NvStatus> {
-    Ok(io.read32(PMU_HALT_STATUS_REGISTER)? & PMU_HALT_STATUS_BIT != 0)
+    Ok(
+        crate::gpu::bar0_poll::status_word(io.read32(PMU_HALT_STATUS_REGISTER)?)?
+            & PMU_HALT_STATUS_BIT
+            != 0,
+    )
 }
 
 fn pmu_halted<S: Services>(io: &mut S) -> Result<bool, Error> {
@@ -1419,7 +1432,11 @@ pub fn pmu_slot_2f0<S: Services>(io: &mut S) -> Result<NvStatus, Error> {
     io.vbios_slot_240(SCRATCH_PMU_REQUEST, word | PMU_STOP_REQUEST)?;
     let mut timeout = io.timeout_start(PMU_STOP_WAIT_US, 0)?;
     let mut status = NvStatus::OK;
+    let mut polls = crate::gpu::bar0_poll::HostBudget::new();
     loop {
+        if !polls.take() {
+            return Err(crate::rmapi::status::TIMEOUT.into());
+        }
         if pmu_halted(io)? {
             return Ok(status);
         }
@@ -1428,6 +1445,9 @@ pub fn pmu_slot_2f0<S: Services>(io: &mut S) -> Result<NvStatus, Error> {
             return Ok(status);
         }
         status = io.timeout_check(&mut timeout, PMU_WAIT_CHECK_LINE)?;
+        if status != NvStatus::OK && status != flcn::TIMEOUT {
+            return Err(status.into());
+        }
     }
 }
 

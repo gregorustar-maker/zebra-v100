@@ -1,17 +1,18 @@
 #!/usr/bin/env bash
 set -eo pipefail
 umask 022
-dry=0 yes=0 offline=0 allow=0
+dry=0 yes=0 offline=0 allow=0 upgrade=0
 for arg in "$@"; do
     case $arg in
         --dry-run) dry=1;; --yes|-y) yes=1;; --offline) offline=1;; --allow-gui-restart) allow=1;;
-        *) printf 'usage: sudo ./install.sh [--dry-run] [--yes|-y] [--offline] [--allow-gui-restart]\n' >&2; exit 2;;
+        --upgrade) upgrade=1;;
+        *) printf 'usage: sudo ./install.sh [--upgrade] [--dry-run] [--yes|-y] [--offline] [--allow-gui-restart]\n' >&2; exit 2;;
     esac
 done
 root=$(cd "$(dirname "$0")" && pwd -P)
 [[ ! -f $root/bin/zebra-v100 ]] || root=$(dirname "$root")
 cd "$root"
-name=zebra-v100 ver=1.1.0 release=580.178.04
+name=zebra-v100 ver=1.1.1 release=580.178.04
 rule=/etc/udev/rules.d/99-zebra-v100-headless.rules
 phase() { printf '[%s] %s\n' "$(date -u +%FT%T.%3NZ)" "$*"; }
 k=$(uname -r)
@@ -36,6 +37,7 @@ if ((EUID==0)); then
 fi
 export RUSTUP_AUTO_INSTALL=0 CARGO_NET_OFFLINE=true PYTHONDONTWRITEBYTECODE=1
 shopt -s nullglob
+if [[ -f $store/installed || -x $bin ]] || compgen -G "/var/lib/dkms/$name/[0-9]*" >/dev/null; then upgrade=1; fi
 # Inventory only. Never invoke nvidia-smi (it can load a driver) or rustup proxies here.
 ID=unknown ID_LIKE=''
 if [[ -f /etc/os-release ]]; then . /etc/os-release; fi
@@ -111,7 +113,7 @@ if [[ $mode == hybrid ]]; then
 else flags+=(--no-kernel-modules --no-drm --no-nouveau-check); fi
 rust=missing target=x86_64-unknown-none tc=$store/toolchain
 dirs=("$tc/rustup/toolchains/1.100.0-x86_64-unknown-linux-gnu/bin")
-if ((offline)); then dirs+=(/usr/bin /usr/local/bin /root/.rustup/toolchains/*-x86_64-unknown-linux-gnu/bin); fi
+if ((offline || upgrade)); then dirs+=(/usr/bin /usr/local/bin /root/.rustup/toolchains/*-x86_64-unknown-linux-gnu/bin); fi
 for dir in "${dirs[@]}"; do
     [[ -x $dir/rustc && -x $dir/cargo ]] || continue
     version=$("$dir/rustc" --version 2>/dev/null || true)
@@ -130,7 +132,11 @@ printf '%s\n' "Zebra $ver AUDIT: $ID ($pm) kernel=$k mode=$mode GV100=$count GUI
  "Rust >=1.100.0 + $target: $rust; missing packages: ${missing[*]:-none}" \
  "gv100.fw=${pack:-missing} nv-kernel.o_binary=${obj:-missing} .run=${run:-missing}" \
  "nvidia-smi=${smi:-missing} libcuda.so.$release=${cuda:-missing}" "PLAN (offline=$offline)"
-if ((offline)); then
+if ((upgrade)); then
+    risk=0
+    printf '%s\n' 'UPGRADE: preserve .zmap, profiles, cache, toolchain and NVIDIA stack.' \
+      'Backup and build DKMS first. Reload only an idle managed cluster; otherwise update on disk.'
+elif ((offline)); then
     printf '%s\n' 'OFFLINE: no network or dependency installation; require local inputs, matching driver/userspace and no active nouveau.'
 else
     ((${#missing[@]}==0)) || printf '%s install: %s\n' "$pm" "${missing[*]}"
@@ -141,6 +147,7 @@ else
     if ((risk && dm)); then printf 'Stop display-manager.service; attempt restart on exit.\n'; fi
     ((!vendor)) || printf 'Execute NVIDIA %s (accept license): %s\n' "$release" "${flags[*]}"
 fi
+if ((!upgrade)); then
 printf '%s\n' 'Verify kernel object SHA-256 for .run (not the whole installer); extract/verify gv100.fw.' \
  'Build Zebra DKMS or install prebuilt; enable/start zebra-v100.service. First scan overwrites VRAM. Check Above 4G and IOMMU.'
 if ((risk)); then printf '\n*** WARNING: LIVE GUI — replacing driver may stop the graphical session and require reboot. Save work! ***\n\n' >&2; fi
@@ -152,6 +159,7 @@ if ((offline)) && { ((${#missing[@]} || vendor || nouveau)) || [[ $rust == missi
     fi
 fi
 printf '%s\n' 'Install compute-only headless udev rule. Pause active GPU pollers during PCI handover.' 'Cold qualification may select open-loop PMGR omission: power limits are not guaranteed.'
+fi
 ((!dry)) || exit 0
 if ((!yes)) && [[ ! -t 0 ]]; then fatal 'no TTY: pass --yes after reviewing --dry-run'; fi
 confirm() { local answer; read -r -p "$1" answer && [[ $answer == y || $answer == Y ]] || fatal 'cancelled'; }
@@ -161,10 +169,45 @@ if ((risk && !allow)); then
 fi
 ((yes)) || confirm 'Proceed with automated setup? [y/N] '
 [[ $(uname -sm) == 'Linux x86_64' && $EUID == 0 ]] || fatal 'run sudo ./install.sh on Linux x86_64'
-[[ $pm != unsupported && $count -ge 1 && $count -le 16 ]] || fatal 'unsupported distribution or no eligible GV100'
 [[ -d /run/systemd/system ]] || fatal 'requires systemd as PID 1'
+exec 9>/run/zebra-v100-install.lock
+flock -n 9 || fatal 'another installer is running'
+stage_source() {
+    python3 -I packaging/stage.py "$source_dir"
+    # DKMS may source its config in a subshell. Pass compiler paths to make itself.
+    printf 'ZEBRA_RUST=%s\n' "$rust" >>"$source_dir/dkms.conf"
+    printf '%s\n' 'MAKE[0]="${MAKE[0]} RUSTC=$ZEBRA_RUST/rustc CARGO=$ZEBRA_RUST/cargo PATH=$ZEBRA_RUST:$PATH CARGO_NET_OFFLINE=true"' \
+      'CLEAN="${CLEAN} RUSTC=$ZEBRA_RUST/rustc CARGO=$ZEBRA_RUST/cargo PATH=$ZEBRA_RUST:$PATH"' >>"$source_dir/dkms.conf"
+}
+publish_file() {
+    local tmp
+    tmp=$(mktemp "$3.XXXXXXXX")
+    install -m"$1" "$2" "$tmp" && mv -fT -- "$tmp" "$3" || { rm -f -- "$tmp"; fatal "cannot publish $3"; }
+}
+install_tools() {
+    local lib=/usr/local/lib/zebra-v100 helper
+    mkdir -p "$lib" "${desktop%/*}"
+    publish_file 644 tools/rmapi_namespace_launcher.py "$lib/rmapi_namespace_launcher.py"
+    phase inspector
+    for helper in qualify.py zebra_inspector.py zebra_doctor.py zmap_tools.py; do
+        publish_file 644 "packaging/$helper" "$lib/$helper"
+    done
+    publish_file 755 packaging/bin/zebra-v100 "$bin"
+    [[ -L $bin-inspector ]] || ln -s zebra-v100 "$bin-inspector"
+    publish_file 644 packaging/zebra-v100-inspector.desktop "$desktop"
+    sha256sum "$desktop" >"$store/desktop.sha256"
+    phase service-setup
+    publish_file 644 packaging/zebra-v100.service "$unit"
+    systemctl daemon-reload
+}
+if ((upgrade)); then
+    . packaging/upgrade.sh
+    upgrade_zebra
+    exit 0
+fi
+[[ $pm != unsupported && $count -ge 1 && $count -le 16 ]] || fatal 'unsupported distribution or no eligible GV100'
 [[ ! -e /sys/module/nvidia_rs && ! -e /run/zebra-v100.json ]] || fatal 'active nvidia_rs; stop it first'
-[[ ! -e $store/installing && ! -e $store/installed && ! -e $source_dir && ! -e $unit && ! -e $bin && ! -e /etc/modprobe.d/zebra-v100.conf && ! -e /usr/local/lib/zebra-v100 ]] || fatal 'installation or conflicting files present; use uninstall.sh before reinstalling'
+[[ ! -e $store/installing && ! -e $store/installed && ! -e $source_dir && ! -e $unit && ! -e $bin && ! -e /etc/modprobe.d/zebra-v100.conf && ! -e /usr/local/lib/zebra-v100 ]] || fatal 'incomplete installation or conflicting files; inspect before proceeding'
 if modinfo -n nvidia_rs >/dev/null 2>&1; then fatal 'foreign nvidia_rs module installed; will not overwrite it'; fi
 [[ ! -L $fw && ! -L $black && ! -L $rule && ! -e $rule && ! -e $desktop && ! -L $desktop && ! -e $bin-inspector && ! -L $bin-inspector ]] || fatal 'unexpected configuration file or symlink'
 if [[ $mode == hybrid ]] && ((vendor || conflict || nouveau)); then fatal 'Preserving hybrid host: provision matching NVIDIA driver and userspace first'; fi
@@ -301,12 +344,7 @@ if [[ -f $work/gv100.fw ]]; then
     sha256sum "$fw" >"$store/firmware.sha256"
 fi
 if [[ ! -f $prebuilt ]]; then
-    python3 -I packaging/stage.py "$source_dir"
-    mkdir -p "$source_dir/reports"
-    # DKMS may source its config in a subshell. Pass compiler paths to make itself.
-    printf 'ZEBRA_RUST=%s\n' "$rust" >>"$source_dir/dkms.conf"
-    printf '%s\n' 'MAKE[0]="${MAKE[0]} RUSTC=$ZEBRA_RUST/rustc CARGO=$ZEBRA_RUST/cargo PATH=$ZEBRA_RUST:$PATH CARGO_NET_OFFLINE=true"' \
-      'CLEAN="${CLEAN} RUSTC=$ZEBRA_RUST/rustc CARGO=$ZEBRA_RUST/cargo PATH=$ZEBRA_RUST:$PATH"' >>"$source_dir/dkms.conf"
+    stage_source
 fi
 if [[ ! -f $prebuilt ]] && command -v dkms >/dev/null; then
     dkms add -m "$name" -v "$ver"
@@ -334,19 +372,7 @@ else
 fi
 depmod -a "$k"
 modinfo -p nvidia_rs | python3 -c 'import sys; params=sys.stdin.read(); sys.exit(not all(k+":" in params for k in "v100_zebra_auto_fastcheck v100_no_pmgr_sn v100_zebra_fabric_sn v100_zebra_fabric_ndiv v100_zebra_fabric_mask".split()))' || fatal 'another module shadows Zebra'
-install -D -m755 packaging/bin/zebra-v100 "$bin"
-install -D -m644 tools/rmapi_namespace_launcher.py /usr/local/lib/zebra-v100/rmapi_namespace_launcher.py
-install -D -m644 packaging/qualify.py /usr/local/lib/zebra-v100/qualify.py
-phase inspector
-for helper in zebra_inspector.py zebra_doctor.py zmap_tools.py; do
-    install -D -m644 "packaging/$helper" "/usr/local/lib/zebra-v100/$helper"
-done
-ln -s zebra-v100 "$bin-inspector"
-install -D -m644 packaging/zebra-v100-inspector.desktop "$desktop"
-sha256sum "$desktop" >"$store/desktop.sha256"
-phase service-setup
-install -D -m644 packaging/zebra-v100.service "$unit"
-systemctl daemon-reload
+install_tools
 systemctl enable zebra-v100.service
 mv "$store/installing" "$store/installed"
 phase cold-start

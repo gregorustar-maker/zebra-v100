@@ -298,6 +298,27 @@ int main(void){
  nv_rs_pci_put(lease);clean(&p);CHECK(fixture_pci_module_refs==0);
  /* The FLR of an unbound GPU: each refusal comes before the reset, and success needs a function that answers after it
   * without a sign of GSP-RM. The GPU starts as the failed teardown left it: WPR2 set, the core active. */
+ /* A control read returning all ones is not a DMA fence. An all-ones
+  * payload with a valid BOOT0, however, remains readable. */
+ p=initial();p.pcie=true;
+ CHECK(!nv_rs_pci_open(&p,&lease));
+ mmio[0]=0x140000a1;mmio[1]=UINT32_MAX;
+ CHECK(!nv_rs_pci_read32(lease,4,&v)&&v==UINT32_MAX);
+ CHECK(!nv_rs_pci_bus_lost(lease));
+ mmio[0]=UINT32_MAX;
+ CHECK(nv_rs_pci_read32_irq(lease,4,&v)==-ENODEV);
+ CHECK(nv_rs_pci_bus_lost(lease));
+ unsigned int before_loss_reads=mmio_reads,before_loss_writes=mmio_writes;
+ mmio[0]=0x140000a1;
+ CHECK(nv_rs_pci_read32(lease,0,&v)==-ENODEV);
+ CHECK(nv_rs_pci_write32_irq(lease,4,0)==-ENODEV);
+ CHECK(nv_rs_pci_write32(lease,0,0)==-ENODEV);
+ CHECK(mmio_reads==before_loss_reads&&mmio_writes==before_loss_writes);
+ nv_rs_pci_mark_removed(lease);
+ CHECK(nv_rs_pci_drain_removed_dma(lease)==-ENODEV);
+ p.disconnected=true;
+ CHECK(!nv_rs_pci_drain_removed_dma(lease));
+ nv_rs_pci_put(lease);clean(&p);
  p=initial();p.pcie=true;p.master=true;p.d3=true;p.length=SZ_2M;p.pm_cap=0x60;p.pmcsr=3|PCI_PM_CTRL_NO_SOFT_RESET;
  u32 *gsp=&mmio[NV_RS_MOCK_GSP_REG/4];
  const u32 gone[5]={1,1,0x3ff,0,0};

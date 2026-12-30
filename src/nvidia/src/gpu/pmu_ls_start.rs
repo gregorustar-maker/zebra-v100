@@ -257,35 +257,46 @@ fn gating<S: Io>(io: &mut S) -> Result<(), NvStatus> {
 /// Falcon+1a0 (_nv028785rm): mailbox rewrite and the memory scrub wait.
 fn scrub_wait<S: Io>(io: &mut S) -> Result<NvStatus, NvStatus> {
     io.gpu_section(true)?;
-    let mailbox = io.read32(MAILBOX0)?;
-    io.write32(MAILBOX0, mailbox)?;
-    let mut timeout = io.timeout_start()?;
-    let status = loop {
-        if io.read32(DMACTL)? & 6 == 0 {
-            break NvStatus::OK;
-        }
-        let status = io.timeout_check(&mut timeout, SCRUB_CHECK_LINE)?;
-        if status == TIMEOUT {
-            break if io.read32(DMACTL)? & 6 == 0 {
-                NvStatus::OK
-            } else {
-                TIMEOUT
-            };
-        }
-        if status != NvStatus::OK {
-            break status;
-        }
-    };
+    let result = (|| {
+        let mailbox = io.read32(MAILBOX0)?;
+        io.write32(MAILBOX0, mailbox)?;
+        let mut timeout = io.timeout_start()?;
+        let mut polls = crate::gpu::bar0_poll::HostBudget::new();
+        let status = loop {
+            if !polls.take() {
+                return Err(crate::rmapi::status::TIMEOUT.into());
+            }
+            if crate::gpu::bar0_poll::status_word(io.read32(DMACTL)?)? & 6 == 0 {
+                break NvStatus::OK;
+            }
+            let status = io.timeout_check(&mut timeout, SCRUB_CHECK_LINE)?;
+            if status == TIMEOUT {
+                break if crate::gpu::bar0_poll::status_word(io.read32(DMACTL)?)? & 6 == 0 {
+                    NvStatus::OK
+                } else {
+                    TIMEOUT
+                };
+            }
+            if status != NvStatus::OK {
+                break status;
+            }
+        };
+        Ok(status)
+    })();
     io.gpu_section(false)?;
-    Ok(status)
+    result
 }
 
 /// PMU+a48 (_nv052213rm).
 fn idle_wait<S: Io>(io: &mut S) -> Result<NvStatus, NvStatus> {
     let mut timeout = io.timeout_start()?;
     let mut last = NvStatus::OK;
+    let mut polls = crate::gpu::bar0_poll::HostBudget::new();
     loop {
-        let value = io.read32(IDLESTATE)?;
+        if !polls.take() {
+            return Err(crate::rmapi::status::TIMEOUT.into());
+        }
+        let value = crate::gpu::bar0_poll::status_word(io.read32(IDLESTATE)?)?;
         if (value >> 1) & 0x7fff == 0 && value & 1 == 0 {
             return Ok(NvStatus::OK);
         }
@@ -294,13 +305,16 @@ fn idle_wait<S: Io>(io: &mut S) -> Result<NvStatus, NvStatus> {
             return Ok(TIMEOUT);
         }
         last = io.timeout_check(&mut timeout, IDLE_CHECK_LINE)?;
+        if last != NvStatus::OK && last != TIMEOUT {
+            return Err(last);
+        }
     }
 }
 
 /// _nv052192rm(gpu, object, true).
 fn reset_engine<S: Io>(io: &mut S) -> Result<NvStatus, NvStatus> {
     io.read32(REG_1221FC)?;
-    if io.read32(ENGINE_RESET_STATUS)? >> 4 & 1 == 0 {
+    if crate::gpu::bar0_poll::status_word(io.read32(ENGINE_RESET_STATUS)?)? >> 4 & 1 == 0 {
         return Ok(RESET_NOT_READY);
     }
     io.write32(ENGINE_RESET, 0)?;
@@ -334,10 +348,14 @@ pub const fn instance_word(address: u64) -> u32 {
 /// context-switch interrupt cleared (PMU+ac0 _nv052215rm).
 fn bind_wait<S: Io>(io: &mut S, falcon_3af: bool, mode: u32) -> Result<NvStatus, NvStatus> {
     let mut status = NvStatus::OK;
-    if !falcon_3af && io.read32(BIND_DONE)? & 1 == 0 {
+    if !falcon_3af && crate::gpu::bar0_poll::status_word(io.read32(BIND_DONE)?)? & 1 == 0 {
         let mut timeout = io.timeout_start()?;
+        let mut polls = crate::gpu::bar0_poll::HostBudget::new();
         loop {
-            let value = io.read32(BIND_STATE)?;
+            if !polls.take() {
+                return Err(crate::rmapi::status::TIMEOUT.into());
+            }
+            let value = crate::gpu::bar0_poll::status_word(io.read32(BIND_STATE)?)?;
             match value >> 12 & 7 {
                 2 => io.write32(CTXACK, 1)?,
                 5 => io.write32(CTXACK, 2)?,

@@ -92,12 +92,12 @@ pub fn detach_request() -> [u8; DETACH_BYTES] {
 
 fn engine_reset<S: Io>(io: &mut S, hold: bool) -> Result<(), NvStatus> {
     io.read32(REG_1221FC)?;
-    if io.read32(ENGINE_RESET_STATUS)? >> 4 & 1 == 0 {
+    if super::bar0_poll::status_word(io.read32(ENGINE_RESET_STATUS)?)? >> 4 & 1 == 0 {
         return Err(NOT_SUPPORTED);
     }
     io.write32(ENGINE_RESET, u32::from(hold))?;
     for _ in 0..10 {
-        io.read32(ENGINE_RESET)?;
+        super::bar0_poll::status_word(io.read32(ENGINE_RESET)?)?;
     }
     Ok(())
 }

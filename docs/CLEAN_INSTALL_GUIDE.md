@@ -1,4 +1,4 @@
-# Zebra V100 1.1.0 — Clean installation / Чистая установка
+# Zebra V100 1.1.1 — Clean installation / Чистая установка
 
 [README](../README.md) · [Download / Скачать](../README.md#setup) · [First start / Первый старт](#timings) · [Registry / Реестр](#community) · [Design / Устройство](HOW_IT_WORKS.md)
 
@@ -58,13 +58,13 @@ sudo -H /root/.cargo/bin/rustc +1.100.0 --target x86_64-unknown-none --print tar
 
 ## 2. First boot policy / Политика первого запуска
 
-**EN.** Check the archive against the distributor's trusted SHA-256. Extract to a trusted directory not writable by others. If an earlier package is installed, stop clients, save maps and profiles privately, uninstall using **that version's** script, then verify no foreign `nvidia_rs` remains. `install.sh` normally starts the service immediately unless hybrid activation is deferred. If a board already needs a known cap, configure it **before** installation with the bundled CLI. Use the actual OBD from trusted inventory, not a PCI address. The ID below is synthetic. Skip this section on uncharacterized hardware; isolate suspect boards first.
+**EN.** Check the archive against the distributor's trusted SHA-256. Extract to a trusted directory not writable by others. For an existing Zebra installation, [upgrade in place](../README.md#updating) without uninstalling. `install.sh` normally starts the service immediately unless hybrid activation is deferred. If a board already needs a known cap, configure it **before** installation with the bundled CLI. Use the actual OBD from trusted inventory, not a PCI address. The ID below is synthetic. Skip this section on uncharacterized hardware; isolate suspect boards first.
 
-**RU.** Сверьте SHA-256 с доверенной контрольной суммой поставщика. Распакуйте в защищённый каталог. Для обновления остановите клиентов, отдельно сохраните паспорта и профили, удалите старый пакет **его** скриптом и убедитесь в отсутствии чужого `nvidia_rs`. `install.sh` обычно сразу запускает службу, кроме отложенного старта в hybrid. Если плате уже нужен известный потолок, задайте его **до** установки через комплектный CLI. Используйте OBD из проверенной описи, а не адрес PCI. Номер ниже синтетический. Не подбирайте параметры вслепую: сначала изолируйте подозрительные платы.
+**RU.** Сверьте SHA-256 с доверенной контрольной суммой поставщика. Распакуйте в защищённый каталог. Если Zebra уже установлена, [обновите её поверх старой версии](../README.md#updating) без удаления. `install.sh` обычно сразу запускает службу, кроме отложенного старта в hybrid. Если плате уже нужен известный потолок, задайте его **до** установки через комплектный CLI. Используйте OBD из проверенной описи, а не адрес PCI. Номер ниже синтетический. Не подбирайте параметры вслепую: сначала изолируйте подозрительные платы.
 
 ```sh
-tar xzf zebra-v100-1.1.0-linux-x86_64.tar.gz
-cd zebra-v100-1.1.0
+tar xzf zebra-v100-1.1.1-linux-x86_64.tar.gz
+cd zebra-v100-1.1.1
 ./packaging/verify-clean-install.sh --dry-run
 # First install needs no profile. / Для чистой установки профиль не нужен.
 ```
@@ -101,7 +101,7 @@ sudo ./packaging/verify-clean-install.sh --cycle > receipt.json
 
 **RU.** `zebra-v100.service` — служба systemd типа oneshot. Установщик ждёт её завершения, а драйвер пишет ход проверки **в журнал ядра**, а не в окно установки. Если счётчики растут, тишина в первом окне нормальна. На четырёх платах по 32 ГиБ отведите **около 35 минут на первый старт службы**. Доли секунды при попадании в кэш относятся **к одной карте**, а не к загрузке ОС.
 
-| Stage / Этап | Typical budget / Ориентир | 1.1.0 lab / Стенд 1.1.0 |
+| Stage / Этап | Typical budget / Ориентир | Earlier results / Ранее на стенде |
 |---|---|---|
 | OS packages / Пакеты ОС | ~3 s with most dependencies present / если почти всё установлено | 3.033 s |
 | Isolated Rust 1.100.0 + `x86_64-unknown-none` / Изолированный Rust и цель | ~14 s | 14.010 s |

@@ -3551,13 +3551,17 @@ pub(crate) fn ptimer(g: &Ga10xGpu) -> u64 {
         return u64::MAX; // `tmrGetCurrentTimeEx_IMPL` of a GPU that is not attached
     }
     let r = g.mem.regs;
-    loop {
-        let hi = r.rd(0x9410);
-        let lo = r.rd(0x9400);
-        if r.rd(0x9410) == hi {
-            return u64::from(hi) << 32 | u64::from(lo);
-        }
+    for _ in 0..8 {
+        if g.mem.hw_gone() { return u64::MAX; }
+        let Ok(hi) = r.try_rd(0x9410) else { return u64::MAX; };
+        if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(hi) { return u64::MAX; }
+        let Ok(lo) = r.try_rd(0x9400) else { return u64::MAX; };
+        if lo == u32::MAX { return u64::MAX; }
+        let Ok(again) = r.try_rd(0x9410) else { return u64::MAX; };
+        if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(again) { return u64::MAX; }
+        if again == hi { return (u64::from(hi) << 32) | u64::from(lo); }
     }
+    u64::MAX
 }
 
 
@@ -4184,6 +4188,7 @@ pub(crate) fn work_submit_token(
     {
         // NvNotification slot `notif_index` at `err_off`: timeStamp, info32, then info16 + status (written last)
         let ns = ptimer(g);
+        if ns == u64::MAX { return Err(ST_INVALID_STATE); }
         let mut rec = [0u8; fw::NV_NOTIFICATION_BYTES];
         let _ = fw::wr64(&mut rec, 0, ns);
         let _ = fw::wr32(&mut rec, 8, token);
@@ -4478,11 +4483,17 @@ pub(crate) fn time_correlation(g: &mut Ga10xGpu, p: &mut [u8]) -> Option<u32> {
             let r = g.mem.regs;
             let (mut best, mut cpu, mut gpu) = (u64::MAX, 0u64, 0u64);
             for _ in 0..3 {
-                let hi = r.rd(0x9410);
+                let Ok(hi) = r.try_rd(0x9410) else { return Some(ST_INVALID_STATE); };
+                if hi == u32::MAX { return Some(ST_INVALID_STATE); }
+                // SAFETY: clock ID 3 is a supported host clock and takes no pointers.
                 let a = unsafe { nv_rs_os_cpu_clock(3) };
-                let lo = r.rd(0x9400);
+                let Ok(lo) = r.try_rd(0x9400) else { return Some(ST_INVALID_STATE); };
+                if lo == u32::MAX { return Some(ST_INVALID_STATE); }
+                // SAFETY: same supported monotonic clock as the first sample.
                 let b = unsafe { nv_rs_os_cpu_clock(3) };
-                if r.rd(0x9410) != hi || b < a {
+                let Ok(again) = r.try_rd(0x9410) else { return Some(ST_INVALID_STATE); };
+                if again == u32::MAX { return Some(ST_INVALID_STATE); }
+                if again != hi || b < a {
                     continue;
                 }
                 if b - a < best {
@@ -4494,12 +4505,16 @@ pub(crate) fn time_correlation(g: &mut Ga10xGpu, p: &mut [u8]) -> Option<u32> {
             if best == u64::MAX {
                 cpu = unsafe { nv_rs_os_cpu_clock(3) };
                 gpu = ptimer(g);
+                if gpu == u64::MAX { return Some(ST_INVALID_STATE); }
             }
             let _ = fw::wr64(p, o, cpu);
             let _ = fw::wr64(p, o + 8, gpu);
         } else {
+            let gpu = ptimer(g);
+            if gpu == u64::MAX { return Some(ST_INVALID_STATE); }
+            // SAFETY: the clock selector was validated by the match above.
             let _ = fw::wr64(p, o, unsafe { nv_rs_os_cpu_clock(clock) });
-            let _ = fw::wr64(p, o + 8, ptimer(g));
+            let _ = fw::wr64(p, o + 8, gpu);
         }
     }
     Some(0)

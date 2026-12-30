@@ -106,8 +106,12 @@ pub fn wait(
         None
     };
     let poll_start = io.monotonic_ns()?;
+    let mut budget = super::bar0_poll::HostBudget::new();
 
     loop {
+        if !budget.take() {
+            return Ok(ExecutedStatus::completed(timeout::EXPIRED));
+        }
         services.service_interrupts(&WAIT_SOURCES)?;
         if ready(services)? {
             return Ok(ExecutedStatus::completed(NvStatus::OK));

@@ -15375,6 +15375,20 @@ void nv_rs_rmapi_node_gpu_remove_by_bdf(u32 domain, u8 bus, u8 slot)
     nv_rs_rmapi_node_gpu_remove_dev(domain, bus, slot, NULL);
 }
 
+extern bool nv_rs_uvm_has_device_mappings(struct device *dev);
+extern bool nv_rs_dma_reg_has_dev(void *dev);
+/* After removal and worker join, distinguish a historical MASTER pin from
+ * outstanding DMA. Never pop a record merely to test whether it exists. */
+bool nv_rs_rmapi_has_device_mappings(struct nv_rs_pci *pci)
+{
+    struct device *dev = nv_rs_pci_device(pci);
+    bool active;
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    active = nv_rs_rmapi_has_pending_unmap_for_dev_locked(dev) || nv_rs_dma_reg_has_dev(dev);
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    return active || nv_rs_uvm_has_device_mappings(dev);
+}
+
 void nv_rs_rmapi_unmap_pci_dma(struct nv_rs_pci *pci)
 {
     struct device *dev = nv_rs_pci_device(pci);

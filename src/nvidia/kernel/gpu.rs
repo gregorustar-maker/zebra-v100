@@ -696,10 +696,7 @@ pub struct Bar0Mapping {
     pub physical: u64,
     pub bytes: u64,
 }
-const MANAGED: u32 = 1 << 29;
-const REMOVED: u32 = 1 << 30;
-const CLOSED: u32 = 1 << 31;
-const REFERENCES: u32 = MANAGED - 1;
+use nv_rs_core::gpu::retirement::{self, MANAGED, REMOVED, CLOSED, REFERENCES};
 #[derive(Clone, Copy)]
 struct Cleanup {
     owner: *mut c_void,
@@ -1869,30 +1866,19 @@ impl Drop for GpuLease {
 }
 /// Caller consumes exactly one live reference and makes no further storage access.
 unsafe fn release(storage: *mut KernelGpu) {
+    // SAFETY: the caller transfers one live lease, and only its last put can finish.
     unsafe {
-        let previous = (&*ptr::addr_of!((*storage).lifetime)).fetch_sub(1, Ordering::AcqRel);
-        if previous & REFERENCES == 1 && previous & REMOVED != 0 {
+        if retirement::put(&*ptr::addr_of!((*storage).lifetime)) {
             finish_removed(storage);
         }
     }
 }
 unsafe fn finish_removed(storage: *mut KernelGpu) {
+    // SAFETY: the last put owns pinned storage through destroy or token handoff; CLOSED excludes new leases.
     unsafe {
-        let Ok(prev_state) = (&*ptr::addr_of!((*storage).lifetime)).try_update(
-            Ordering::AcqRel,
-            Ordering::Acquire,
-            |state| {
-                if state & CLOSED == 0 && state & REMOVED != 0 && state & REFERENCES == 0 {
-                    Some(state | CLOSED)
-                } else {
-                    None
-                }
-            },
-        ) else {
+        let Some(managed) = retirement::claim(&*ptr::addr_of!((*storage).lifetime)) else {
             return;
         };
-        let managed = prev_state & MANAGED;
-        // No live lease or driver reference exists now. Only here may &mut form.
         let result = (&mut *storage).close_resources();
         let cleanup = (*storage).cleanup;
         if result.is_ok() {
@@ -1902,9 +1888,10 @@ unsafe fn finish_removed(storage: *mut KernelGpu) {
             }
         } else {
             // Transfer a reference to the cleanup worker before scheduling it.
-            (&*ptr::addr_of!((*storage).lifetime))
-                .store(managed | REMOVED | 1, Ordering::Release);
+            retirement::retain(&*ptr::addr_of!((*storage).lifetime), managed);
             if let Some(c) = cleanup {
+                // This transfers the sole token to the C lease gate. On loss
+                // it parks the token without scheduling a hardware retry.
                 (c.retry)(c.owner);
             }
         }
@@ -2479,17 +2466,22 @@ pub unsafe extern "C" fn nv_rs_gpu_mark_removed(storage: *mut KernelGpu) {
 /// reference exactly once, as the caller's LAST access to its cleanup context.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gpu_release_driver(storage: *mut KernelGpu) {
+    // SAFETY: caller transfers the unique base; release may destroy storage.
     unsafe {
-        nv_rs_gpu_mark_removed(storage);
-        release(storage);
+        if retirement::release_driver(&*ptr::addr_of!((*storage).lifetime)) {
+            finish_removed(storage);
+        }
     }
 }
 /// # Safety
 /// Called by the serialized cleanup worker holding the retained retry reference.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gpu_retry_cleanup(storage: *mut KernelGpu) {
+    // SAFETY: the worker holds the sole retained reference until this handoff.
     unsafe {
-        release(storage);
+        if retirement::retry_cleanup(&*ptr::addr_of!((*storage).lifetime)) {
+            finish_removed(storage);
+        }
     }
 }
 

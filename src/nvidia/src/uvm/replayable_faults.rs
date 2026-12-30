@@ -354,7 +354,11 @@ fn issue_mmu_invalidate(
     // 1. Wait for MMU invalidate FIFO space (`0x100c80 & 0x00ff_0000 != 0`).
     let mut fifo_ready = false;
     for _ in 0..10_000 {
-        if (io.read32(MMU_INVALIDATE_STATUS)? & 0x00ff_0000) != 0 {
+        let word = io.read32(MMU_INVALIDATE_STATUS)?;
+        if crate::gpu::bar0_poll::is_pri_fault_word(word) {
+            return Err(crate::gpu::stage::GPU_IS_LOST);
+        }
+        if word & 0x00ff_0000 != 0 {
             fifo_ready = true;
             break;
         }
@@ -386,7 +390,11 @@ fn issue_mmu_invalidate(
     // 4. Wait for global ACK (`0x100c80 & 0x8000 != 0`).
     let mut acked = false;
     for _ in 0..10_000 {
-        if (io.read32(MMU_INVALIDATE_STATUS)? & 0x8000) != 0 {
+        let word = io.read32(MMU_INVALIDATE_STATUS)?;
+        if crate::gpu::bar0_poll::is_pri_fault_word(word) {
+            return Err(crate::gpu::stage::GPU_IS_LOST);
+        }
+        if word & 0x8000 != 0 {
             acked = true;
             break;
         }
@@ -403,7 +411,11 @@ fn fb_flush(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
     io.write32(FB_FLUSH_REG, 1)?;
     let mut flushed = false;
     for _ in 0..10_000 {
-        if (io.read32(FB_FLUSH_REG)? & 3) == 0 {
+        let word = io.read32(FB_FLUSH_REG)?;
+        if crate::gpu::bar0_poll::is_pri_fault_word(word) {
+            return Err(crate::gpu::stage::GPU_IS_LOST);
+        }
+        if word & 3 == 0 {
             flushed = true;
             break;
         }
@@ -1612,7 +1624,11 @@ pub fn issue_mmu_cancel_targeted<R: RegisterIo>(
     let trigger: u32 = (1 << 31) | (3 << 3) | (1 << 6) | (1 << 7);
     io.write32(0x0010_0cbc, trigger)?;
     for _ in 0..100_000 {
-        if (io.read32(0x0010_0c80)? & 0x8000) != 0 {
+        let word = io.read32(0x0010_0c80)?;
+        if crate::gpu::bar0_poll::is_pri_fault_word(word) {
+            return Err(crate::gpu::stage::GPU_IS_LOST);
+        }
+        if word & 0x8000 != 0 {
             return Ok(());
         }
     }

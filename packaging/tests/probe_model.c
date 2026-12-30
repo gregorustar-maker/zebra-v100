@@ -62,6 +62,7 @@ static bool memchr_inv(const u8 *p, u8 v, size_t n) {
 #define PCI_CLASS_DISPLAY_VGA 0x300
 #define PCI_CLASS_DISPLAY_3D 0x302
 #define pci_dev_is_disconnected(x) 0
+#define nv_rs_pci_io_blocked(x) 0
 #define nv_rs_pci_is_primary_display(x) 0
 #define container_of(p,t,f) ((t *)((char *)(p)-offsetof(t,f)))
 #define sysfs_emit(buf,...) snprintf(buf,512,__VA_ARGS__)

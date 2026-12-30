@@ -2340,11 +2340,14 @@ fn run_legacy_acr_hs_falcon(
     }
 
     // Wait for Falcon IMEM/DMEM scrubbing idle (`DMACTL` bits 2:1).
-    for _ in 0..10_000 {
+    for attempt in 0..10_000 {
         let dma = guard.read(falcon_base + 0x10c)?;
+        if dma == u32::MAX { return Err(-19); }
         if (dma & 0x6) == 0 {
             break;
         }
+        if attempt == 9_999 { return Err(-110); }
+        // SAFETY: bounded one-microsecond delay without dereferencing any device pointer.
         unsafe { nv_rs_os_busy_us(1) };
     }
 
@@ -2386,6 +2389,7 @@ fn run_legacy_acr_hs_falcon(
     guard.write(falcon_base + 0x100, 0x2)?;
     for _ in 0..200_000 {
         let cpuctl = guard.read(falcon_base + 0x100)?;
+        if cpuctl == u32::MAX { return Err(-19); }
         if (cpuctl & 0x10) != 0 {
             return guard.read(falcon_base + 0x040);
         }

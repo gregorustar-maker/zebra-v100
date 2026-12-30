@@ -358,9 +358,7 @@ fn gv100_preos_image_starts_like_devinit_but_is_left_running() {
         assert_eq!(failed, Err(Error::Provider(CUT)), "{at} {entry}");
         let mut want = whole.trace[..at].to_vec();
         let section = want.iter().rposition(|done| done.starts_with("gs:"));
-        let halt = |begin: usize| {
-            want[begin] == "gs:1" && !whole.trace[begin + 1].starts_with("r:10a040:")
-        };
+        let halt = |begin: usize| want[begin] == "gs:1";
         if section.is_some_and(halt) && entry != "gs:0" {
             closed += 1;
             want.push("gs:0".to_string());
@@ -575,7 +573,11 @@ fn acr_stop_requires_usable_halt_after_confirmed_reset() {
         io.reads.insert(0x10a100, vec![word]);
         assert_eq!(
             wait_acr_stop(&mut io, &pmu(), hold, release),
-            Ok((NvStatus::OK, expected))
+            if word == u32::MAX {
+                Err(Error::Provider(crate::gpu::stage::GPU_IS_LOST))
+            } else {
+                Ok((NvStatus::OK, expected))
+            }
         );
     }
     let mut io = gp104_cold_pmu();
@@ -588,7 +590,22 @@ fn acr_stop_requires_usable_halt_after_confirmed_reset() {
 }
 
 #[test]
-fn gp104_scrub_rechecks_only_timeout_after_an_all_ones_read() {
+fn surprise_down_during_acr_scrub_closes_section_without_retry() {
+    let mut io = gp104_cold_pmu();
+    let gpu = inputs_of(&io).gpu;
+    io.reads.insert(0x10a10c, vec![u32::MAX, 0]);
+    assert_eq!(
+        scrub_wait(&mut io, &pmu(), gpu),
+        Err(Error::Provider(crate::gpu::stage::GPU_IS_LOST))
+    );
+    assert_eq!(
+        io.trace.join(" "),
+        "gs:1 r:10a040:300 w:10a040:300 ts:0:0 r:10a10c:ffffffff gs:0"
+    );
+}
+
+#[test]
+fn gp104_scrub_rechecks_timeout_after_a_busy_read() {
     // Words returned by the MMIO layer, after _nv031155rm. _nv059506rm
     // calls _nv055400rm once more on 0x65, never on another error.
     for (check, last, expected, polls) in [
@@ -596,20 +613,20 @@ fn gp104_scrub_rechecks_only_timeout_after_an_all_ones_read() {
         (0x65, 0, ResetStep::Confirmed, "tc:56:65 r:10a10c:0"),
         (
             0x65,
-            u32::MAX,
+            6,
             ResetStep::Failed(flcn::TIMEOUT),
-            "tc:56:65 r:10a10c:ffffffff",
+            "tc:56:65 r:10a10c:6",
         ),
         (0x40, 0, ResetStep::Failed(NvStatus(0x40)), "tc:56:40"),
     ] {
         let mut io = gp104_cold_pmu();
         let gpu = inputs_of(&io).gpu;
-        io.reads.insert(0x10a10c, vec![u32::MAX, last]);
+        io.reads.insert(0x10a10c, vec![6, last]);
         io.checks.push(check);
         assert_eq!(scrub_wait(&mut io, &pmu(), gpu), Ok(expected));
         assert_eq!(
             io.trace.join(" "),
-            format!("gs:1 r:10a040:300 w:10a040:300 ts:0:0 r:10a10c:ffffffff {polls} gs:0")
+            format!("gs:1 r:10a040:300 w:10a040:300 ts:0:0 r:10a10c:6 {polls} gs:0")
         );
     }
 }
@@ -688,10 +705,14 @@ fn gv100_reset_fallback_requires_hardware_evidence_to_release_dma() {
         let result = pmu_reset_sequence(&mut io, &state, &inputs);
         assert_eq!(
             result,
-            Ok(PmuResetOutcome {
-                status,
-                reset_confirmed: confirmed,
-            }),
+            if matches!(case, "false stall ack" | "invalid final scrub read") {
+                Err(Error::Provider(crate::gpu::stage::GPU_IS_LOST))
+            } else {
+                Ok(PmuResetOutcome {
+                    status,
+                    reset_confirmed: confirmed,
+                })
+            },
             "{case}"
         );
         let reach = Reach {

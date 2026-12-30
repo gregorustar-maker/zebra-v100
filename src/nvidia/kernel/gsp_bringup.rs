@@ -2471,8 +2471,14 @@ fn retry_dma_leases(gpu_id: u32) -> bool {
     rmapi_drained && drained
 }
 
+/// Join the specific binding's cold IRQ callbacks outside the RM node lock.
+/// The C owner retains the PCI lease throughout this retirement attempt.
 #[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_gpu_pm_retry_dma_leases(gpu_id: u32) -> bool {
+pub extern "C" fn nv_rs_gpu_pm_retry_dma_leases(gpu_id: u32, pci: *mut core::ffi::c_void) -> bool {
+    #[cfg(not(nv_rs_edu_guest))]
+    if !pci.is_null() && crate::irq::retry_deferred_cold_irq_closes_for_pci(pci).is_err() {
+        return false;
+    }
     #[cfg(not(test))]
     let _node_guard = NodeLockGuard::acquire();
     retry_dma_leases(gpu_id)
@@ -3124,7 +3130,7 @@ pub extern "C" fn nv_rs_gpu_pm_mark_suspend_teardown_skipped(gpu_id: u32) {
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub extern "C" fn nv_rs_gpu_pm_retry_retained_cleanup(gpu_id: u32) -> i32 {
-    nv_rs_gpu_pm_retry_dma_leases(gpu_id);
+    nv_rs_gpu_pm_retry_dma_leases(gpu_id, core::ptr::null_mut());
     if !dma_quarantined(gpu_id) {
         0
     } else {

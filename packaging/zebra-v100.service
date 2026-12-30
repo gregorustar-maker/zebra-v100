@@ -1,5 +1,5 @@
 [Unit]
-Description=Zebra V100 1.1.0 — bind idle GV100 cards and persist calibration
+Description=Zebra V100 1.1.1 — bind idle GV100 cards and persist calibration
 After=local-fs.target systemd-modules-load.service systemd-udev-trigger.service
 Before=display-manager.service gdm.service nvidia-persistenced.service ollama.service docker.service cougar-lcd.service
 ConditionPathExists=/sys/bus/pci/devices
@@ -8,7 +8,7 @@ ConditionPathExists=/sys/bus/pci/devices
 Type=oneshot
 RemainAfterExit=yes
 TimeoutStartSec=infinity
-TimeoutStopSec=180
+TimeoutStopSec=15s
 # up validates /etc/zebra-v100/profiles.conf before detaching any PCI device.
 ExecStart=/usr/local/bin/zebra-v100 up
 ExecStop=/usr/local/bin/zebra-v100 down --park

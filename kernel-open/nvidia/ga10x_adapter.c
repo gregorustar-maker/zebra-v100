@@ -405,7 +405,7 @@ int nv_rs_ga10x_pci_identity(struct nv_rs_pci *pci, u32 *identity)
 {
     struct pci_dev *pdev = pci ? nv_rs_pci_pdev(pci) : NULL;
 
-    if (!pdev || !identity || nv_rs_pci_is_removed(pci))
+    if (!pdev || !identity || nv_rs_pci_io_blocked(pci))
         return -ENODEV;
     *identity = pdev->vendor | ((u32)pdev->device << 16);
     return 0;
@@ -418,7 +418,7 @@ int nv_rs_ga10x_bar_resources(struct nv_rs_pci *pci, struct nv_rs_bar_resources 
     unsigned int i;
     u64 mapped;
 
-    if (!pdev || !out || nv_rs_pci_is_removed(pci) || !pdev->bus)
+    if (!pdev || !out || nv_rs_pci_io_blocked(pci) || !pdev->bus)
         return -ENODEV;
     memset(out, 0, sizeof(*out));
     if (nv_rs_pci_bar0_info(pci, &mapped, &out->mapped_bar0[0], &out->mapped_bar0[1]) || !mapped)
@@ -447,7 +447,7 @@ int nv_rs_ga10x_bar_resources(struct nv_rs_pci *pci, struct nv_rs_bar_resources 
     }
     if (out->mapped_bar0[0] != out->bars[0].start || out->mapped_bar0[1] != out->bars[0].bytes)
         return -EIO;
-    return nv_rs_pci_is_removed(pci) ? -ENODEV : 0;
+    return nv_rs_pci_io_blocked(pci) ? -ENODEV : 0;
 }
 
 struct nv_rs_ga10x_pci_info {
@@ -860,7 +860,7 @@ int nv_rs_ga10x_cfg_read32(struct nv_rs_pci *pci, u32 offset, u32 *value)
 {
     struct pci_dev *pdev = pci ? nv_rs_pci_pdev(pci) : NULL;
 
-    if (!pdev || !value || nv_rs_pci_is_removed(pci))
+    if (!pdev || !value || nv_rs_pci_io_blocked(pci))
         return -ENODEV;
     return pcibios_err_to_errno(pci_read_config_dword(pdev, offset, value));
 }
@@ -904,7 +904,7 @@ void nv_rs_ga10x_link_caps(struct nv_rs_pci *pci, u32 *gpu, u32 *root,
         *root_ctrl_status = 0;
     if (irq)
         *irq = 0;
-    if (!pdev || nv_rs_pci_is_removed(pci))
+    if (!pdev || nv_rs_pci_io_blocked(pci))
         return;
     if (irq)
         *irq = pdev->irq;
@@ -930,7 +930,7 @@ int nv_rs_ga10x_cfg_write32(struct nv_rs_pci *pci, u32 offset, u32 value)
 {
     struct pci_dev *pdev = pci ? nv_rs_pci_pdev(pci) : NULL;
 
-    if (!pdev || nv_rs_pci_is_removed(pci))
+    if (!pdev || nv_rs_pci_io_blocked(pci))
         return -ENODEV;
     return pcibios_err_to_errno(pci_write_config_dword(pdev, offset, value));
 }

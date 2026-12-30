@@ -2565,7 +2565,7 @@ fn runtime_nvdec_boot(io: &mut PmuIo<'_, '_>, nvdec_wpr_addr: u64) {
         let _ = RegisterIo::write32(io.registers, base + ls::ENGINE_RESET, rst | 1);
         let _ = RegisterIo::write32(io.registers, base + ls::ENGINE_RESET, rst & !1);
     }
-    for _ in 0..10_000 {
+    for attempt in 0..10_000 {
         if io.budget_spent() {
             return;
         }
@@ -2576,6 +2576,8 @@ fn runtime_nvdec_boot(io: &mut PmuIo<'_, '_>, nvdec_wpr_addr: u64) {
         if v & 0x6 == 0 {
             break;
         }
+        if attempt == 9_999 { return; }
+        // SAFETY: bounded delay in an existing non-sleeping hardware poll.
         unsafe { nv_rs_os_busy_us(1) };
     }
     // `_nv028391rm` -> `_nv043191rm`: PMU LSFM bootstrap request for FALCON_NVDEC (id = 4).
@@ -2594,7 +2596,7 @@ fn runtime_nvdec_boot(io: &mut PmuIo<'_, '_>, nvdec_wpr_addr: u64) {
     let _ = RegisterIo::write32(io.registers, base + ls::IRQDEST, 0xfff2);
     // `_nv028401rm` (LS segment-table start): wait DMATRFCMD not-full (bit 0 == 0),
     // program DMATRFBASE/BASE1 with WPR image phys, DMATRFMOFFS=0, DMATRFFBOFFS=0, start CPU.
-    for _ in 0..10_000 {
+    for attempt in 0..10_000 {
         let v = RegisterIo::read32(io.registers, base + 0x118).unwrap_or(u32::MAX);
         if v == u32::MAX {
             return;
@@ -2602,6 +2604,8 @@ fn runtime_nvdec_boot(io: &mut PmuIo<'_, '_>, nvdec_wpr_addr: u64) {
         if v & 1 == 0 {
             break;
         }
+        if attempt == 9_999 { return; }
+        // SAFETY: bounded delay in an existing non-sleeping hardware poll.
         unsafe { nv_rs_os_busy_us(1) };
     }
     let _ = RegisterIo::write32(io.registers, base + 0x110, (nvdec_wpr_addr >> 8) as u32);
@@ -6597,6 +6601,7 @@ fn wait_init(io: &mut PmuIo<'_, '_>) -> bool {
     let mut scratch = [0u8; 0x18];
     let (mut passes, mut pending) = (0u32, 0u32);
     let status = loop {
+        if passes >= 1_000_000 { break Ok(None); }
         passes += 1;
         let seen = match pmu_fbq::Io::interrupt_pass(io) {
             Ok(seen) => seen,
@@ -7899,7 +7904,7 @@ fn runtime_pmu_power_poll_status(io: &mut PmuIo<'_, '_>, mask: u32, count: u16, 
     *field!(io, budget) = None;
     let target = k.saturating_add(3);
     let mut mw = 0u32;
-    while k < target {
+    'sample: while k < target {
         let (st, cpuctl) = if let Some((st, cpuctl)) = pmu_power_read_blocked(io) {
             log(8, st, cpuctl, 0);
             (st, cpuctl)
@@ -7918,6 +7923,10 @@ fn runtime_pmu_power_poll_status(io: &mut PmuIo<'_, '_>, mask: u32, count: u16, 
         // Stock reads the record about 1 s after each copy-out.
         let mut t = 0;
         while t < 1000 {
+            if t % 10 == 0 && !matches!(RegisterIo::read32(io.registers, 0), Ok(v) if v != u32::MAX) {
+                break 'sample;
+            }
+            // SAFETY: existing one-millisecond startup delay, checked every ten quanta.
             unsafe { nv_rs_os_busy_us(1_000) };
             t += 1;
         }

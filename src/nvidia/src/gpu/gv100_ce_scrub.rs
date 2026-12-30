@@ -1392,7 +1392,11 @@ pub struct StopOutcome {
 }
 
 fn poll_bit_clear<H: ScrubCeHw>(hw: &mut H, reg: u64, mask: u32, iters: u32) -> bool {
-    if (hw.rd32(reg) & mask) == 0 {
+    let initial = hw.rd32(reg);
+    if initial == u32::MAX {
+        return false;
+    }
+    if (initial & mask) == 0 {
         return true;
     }
     for _ in 0..iters {

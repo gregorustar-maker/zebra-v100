@@ -1859,6 +1859,14 @@ pub unsafe extern "C" fn nv_rs_dma_reg_pop_for_alloc(alloc_ptr: *mut c_void) -> 
     retire_dma_record(DmaMapLedger::pop_for_alloc_record(slots.as_mut_slice(), alloc_ptr as usize))
 }
 
+/// Called after admission closes, under nv_rs_rmapi_alloc_lock.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_dma_reg_has_dev(dev: *mut c_void) -> bool {
+    // SAFETY: the C caller holds the map ledger mutex throughout the scan.
+    let slots = unsafe { &*ptr::addr_of!(DMA_MAP_SLOTS) };
+    slots.as_slice().iter().flatten().any(|entry| entry.dev_ptr == dev as usize)
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_dma_reg_pop_for_dev(dev_ptr: *mut c_void) -> *mut c_void {
     let slots = unsafe { &mut *ptr::addr_of_mut!(DMA_MAP_SLOTS) };
@@ -2479,6 +2487,14 @@ pub unsafe extern "C" fn nv_rs_uvm_dma_pop_cpu(
         }
         None => false,
     }
+}
+
+/// Called after admission closes, under nv_rs_uvm_cpu_dma_lock.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_dma_has_dev(dev: *mut c_void) -> bool {
+    // SAFETY: the CPU DMA mutex prevents mutation or resize during inspection.
+    let slots = unsafe { &*ptr::addr_of!(UVM_CPU_DMA_SLOTS) };
+    slots.as_slice().iter().any(|entry| entry.maps_device(dev as usize))
 }
 
 #[unsafe(no_mangle)]

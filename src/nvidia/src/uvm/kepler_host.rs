@@ -479,14 +479,24 @@ pub fn access_counter_clear_targeted_unsupported() -> Result<(), NvStatus> {
 /// supply volatile/ordered BAR0 reads before calling this. Read errors from
 /// `io` are propagated immediately.
 pub fn get_time(io: &mut impl RegisterIo) -> Result<u64, NvStatus> {
-    loop {
-        let time1_first = io.read32(TIME1_BAR0_OFFSET)?;
-        let time0 = io.read32(TIME0_BAR0_OFFSET)?;
-        let time1_second = io.read32(TIME1_BAR0_OFFSET)?;
-        if time1_second == time1_first {
-            return Ok(((time1_first as u64) << 32) + u64::from(time0));
+    for _ in 0..8 {
+        let hi = io.read32(TIME1_BAR0_OFFSET)?;
+        if crate::gpu::bar0_poll::is_pri_fault_word(hi) {
+            return Err(crate::gpu::stage::GPU_IS_LOST);
+        }
+        let lo = io.read32(TIME0_BAR0_OFFSET)?;
+        if lo == u32::MAX {
+            return Err(crate::gpu::stage::GPU_IS_LOST);
+        }
+        let again = io.read32(TIME1_BAR0_OFFSET)?;
+        if crate::gpu::bar0_poll::is_pri_fault_word(again) {
+            return Err(crate::gpu::stage::GPU_IS_LOST);
+        }
+        if hi == again {
+            return Ok((u64::from(hi) << 32) | u64::from(lo));
         }
     }
+    Err(crate::rmapi::status::TIMEOUT)
 }
 
 #[cfg(test)]
@@ -499,6 +509,31 @@ mod tests {
 
     mod vectors {
         include!("kepler_host_vectors.rs");
+    }
+
+    #[test]
+    fn surprise_down_during_ptimer_rollover() {
+        for bad in 0..3 {
+            let mut reads = [
+                (TIME1_BAR0_OFFSET, 1),
+                (TIME0_BAR0_OFFSET, 32),
+                (TIME1_BAR0_OFFSET, 2),
+            ];
+            reads[bad].1 = u32::MAX;
+            let mut io = MockIo::new(&reads);
+            assert_eq!(get_time(&mut io), Err(crate::gpu::stage::GPU_IS_LOST));
+            assert_eq!(io.cursor, bad + 1);
+        }
+        let reads = [
+            (TIME1_BAR0_OFFSET, 1),
+            (TIME0_BAR0_OFFSET, 32),
+            (TIME1_BAR0_OFFSET, 2),
+        ]
+        .repeat(8);
+        assert_eq!(
+            get_time(&mut MockIo::new(&reads)),
+            Err(crate::rmapi::status::TIMEOUT)
+        );
     }
 
     struct MockIo<'a> {
@@ -642,6 +677,12 @@ mod tests {
                 23 => {
                     let mut io = MockIo::new(v.script);
                     let got = get_time(&mut io);
+                    if let Some(first) = v.script.iter().position(|&(_, word)| word == u32::MAX) {
+                        assert_eq!(got, Err(crate::gpu::stage::GPU_IS_LOST), "{}", v.label);
+                        assert_eq!(io.cursor, first + 1);
+                        io.check_log(&v.mmio[..first + 1]);
+                        continue;
+                    }
                     assert_eq!(got, Ok(v.ret_u64), "{}", v.label);
                     assert_eq!(io.cursor, v.script.len(), "script fully consumed");
                     io.check_log(v.mmio);

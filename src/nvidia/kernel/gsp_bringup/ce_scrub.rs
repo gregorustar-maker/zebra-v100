@@ -613,14 +613,17 @@ fn host_flush_tlb_ga102(host: &mut GspPciHost<'_>, pde3: u64) -> NvStatus {
 #[inline(never)]
 fn read_ptimer_ns(host: &mut GspPciHost<'_>) -> u64 {
     for _ in 0..8u32 {
-        let hi1 = host.read32(0x9410).unwrap_or(0);
-        let lo = host.read32(0x9400).unwrap_or(0);
-        let hi2 = host.read32(0x9410).unwrap_or(0);
+        let hi1 = host.read32(0x9410).unwrap_or(u32::MAX);
+        if hi1 == u32::MAX { return u64::MAX; }
+        let lo = host.read32(0x9400).unwrap_or(u32::MAX);
+        if lo == u32::MAX { return u64::MAX; }
+        let hi2 = host.read32(0x9410).unwrap_or(u32::MAX);
+        if hi2 == u32::MAX { return u64::MAX; }
         if hi1 == hi2 {
             return (u64::from(hi1) << 32) | u64::from(lo);
         }
     }
-    0
+    u64::MAX
 }
 
 /// Builds a 1:1 BAR1 identity mapping (2 MiB huge-page V2 PTEs) over `[0, video_end)` plus
@@ -1032,6 +1035,7 @@ pub(crate) fn gsp_ce_scrub_wait_with<I: ScrubCeIo>(
         let mut prev_ns = start_ns;
         let safety_ticks = timeout_us.div_ceil(100).max(100).saturating_mul(2);
         for _ in 0..safety_ticks {
+            if prev_ns == u64::MAX { read_failed = true; break; }
             io.schedule_tick();
             match io.read_sem() {
                 Some(sem) if gv100_ce_scrub::scrub_seq_reached(sem, target_seq) => {
@@ -1047,13 +1051,14 @@ pub(crate) fn gsp_ce_scrub_wait_with<I: ScrubCeIo>(
                 break;
             }
             let now_ns = io.read_ptimer_ns();
+            if now_ns == u64::MAX { read_failed = true; break; }
             if now_ns.wrapping_sub(start_ns) >= timeout_ns {
                 break;
             }
             if now_ns.wrapping_sub(prev_ns) < 100_000 {
                 io.busy_us(100);
             }
-            prev_ns = io.read_ptimer_ns();
+            prev_ns = now_ns;
         }
     }
     // Fail-closed: whether the wait timed out or semaphore reads failed, stop and retire the

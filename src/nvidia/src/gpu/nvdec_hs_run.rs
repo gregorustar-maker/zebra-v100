@@ -487,7 +487,7 @@ fn mc_reset<S: Io>(io: &mut S, listed: Option<u32>, enable: bool) -> Result<(), 
 
 /// _nv055400rm: the condition _nv028785rm waits for.
 pub(super) fn scrub_readback<S: Io>(io: &mut S, falcon: &Falcon) -> Result<(u32, bool), Error> {
-    let word = rd(io, falcon, DMACTL)?;
+    let word = crate::gpu::bar0_poll::status_word(rd(io, falcon, DMACTL)?)?;
     Ok((word, word & 6 == 0))
 }
 
@@ -522,20 +522,29 @@ pub(super) fn scrub_wait<S: Io>(io: &mut S, falcon: &Falcon, gpu: GpuFlags) -> R
         return Ok(());
     }
     io.gpu_section(true)?;
-    let mailbox = rd(io, falcon, MAILBOX0)?;
-    wr(io, falcon, MAILBOX0, mailbox)?;
-    let mut timeout = io.timeout_start(0, 0)?;
-    while !scrub_readback(io, falcon)?.1 {
-        let status = io.timeout_check(&mut timeout, SCRUB_CHECK_LINE)?;
-        if status != NvStatus::OK {
-            if status == TIMEOUT {
-                scrub_readback(io, falcon)?;
+    let result = (|| {
+        let mailbox = rd(io, falcon, MAILBOX0)?;
+        wr(io, falcon, MAILBOX0, mailbox)?;
+        let mut timeout = io.timeout_start(0, 0)?;
+        let mut polls = crate::gpu::bar0_poll::HostBudget::new();
+        while !scrub_readback(io, falcon)?.1 {
+            if !polls.take() {
+                return Err(crate::rmapi::status::TIMEOUT.into());
             }
-            break;
+            let status = io.timeout_check(&mut timeout, SCRUB_CHECK_LINE)?;
+            if status != NvStatus::OK {
+                if status == TIMEOUT {
+                    if scrub_readback(io, falcon)?.1 {
+                        break;
+                    }
+                }
+                return Err(status.into());
+            }
         }
-    }
+        Ok(())
+    })();
     io.gpu_section(false)?;
-    Ok(())
+    result
 }
 
 fn reset_phase<S: Io>(
@@ -770,9 +779,13 @@ pub(super) fn wait_halt_for<S: Io>(
 ) -> Result<NvStatus, Error> {
     let mut timeout = io.timeout_start(microseconds, flags)?;
     let mut status = NvStatus::OK;
-    while rd(io, falcon, CPUCTL)? & CPUCTL_HALTED == 0 {
+    let mut polls = crate::gpu::bar0_poll::HostBudget::new();
+    while crate::gpu::bar0_poll::status_word(rd(io, falcon, CPUCTL)?)? & CPUCTL_HALTED == 0 {
+        if !polls.take() {
+            return Err(crate::rmapi::status::TIMEOUT.into());
+        }
         status = io.timeout_check(&mut timeout, HALT_CHECK_LINE)?;
-        if status == TIMEOUT {
+        if status != NvStatus::OK {
             break;
         }
     }

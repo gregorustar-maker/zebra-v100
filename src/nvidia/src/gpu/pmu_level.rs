@@ -380,14 +380,20 @@ pub fn interrupt_pass<S: RegisterIo>(
     gate: &PassGate,
     pmu_pmc_mask: u32,
 ) -> Result<bool, NvStatus> {
-    io.read32(BOOT0)?;
+    if super::bar0_poll::is_pri_fault_word(io.read32(BOOT0)?) {
+        return Err(super::stage::GPU_IS_LOST);
+    }
     if !gate.gpu_915 || gate.gpu_917 || gate.gpu_918 != 0 || gate.gpu_926 {
         return Ok(false);
     }
     if gate.gpu_69e4 == 3 {
         return Ok(false);
     }
-    Ok(io.read32(PMC_INTR_0)? & pmu_pmc_mask != 0)
+    let pending = io.read32(PMC_INTR_0)?;
+    if super::bar0_poll::is_pri_fault_word(pending) {
+        return Err(super::stage::GPU_IS_LOST);
+    }
+    Ok(pending & pmu_pmc_mask != 0)
 }
 
 /// Whether the Lpwr function `_nv043006rm(gpu, lpwr, enable)` does anything.

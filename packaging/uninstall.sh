@@ -70,12 +70,12 @@ for kind in firmware direct headless; do
 done
 rm -f -- /etc/modprobe.d/zebra-v100.conf
 if [[ -f $store/dkms ]]; then
-    (umask 022; dkms remove -m zebra-v100 -v 1.1.0 --all)
+    (umask 022; dkms remove -m zebra-v100 -v 1.1.1 --all)
     rm "$store/dkms"
 fi
 if [[ -f $store/installed ]]; then read -r k <"$store/installed"; else read -r k <"$store/installing"; fi
 if [[ -d /lib/modules/$k ]]; then (umask 022; depmod -a "$k"); fi
-rm -rf -- /usr/src/zebra-v100-1.1.0
+rm -rf -- /usr/src/zebra-v100-1.1.1
 if ((purge)); then rm -f -- "$store/qualified.json"; fi
 rmdir /lib/firmware/nvidia-rs 2>/dev/null || true
 rm -f -- "$bin" "$unit" /usr/local/lib/zebra-v100/rmapi_namespace_launcher.py /etc/modprobe.d/zebra-v100.conf /run/zebra-v100.lock

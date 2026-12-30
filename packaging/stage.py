@@ -12,12 +12,12 @@ BASE = ['Cargo.toml','Cargo.lock','rust-toolchain.toml','rustfmt.toml','Makefile
         'tools/check_kernel_module.py','tools/prepare_kernel_archive.py','tools/timer-timeout-build-product.py',
         'tools/stock_abi.py','tools/extract_gv100_firmware.py','tools/fetch_580_kernel_object.sh',
         'tools/rmapi_namespace_launcher.py','packaging/dkms.conf']
-DIST = ['README.md','docs/HOW_IT_WORKS.md','docs/CLEAN_INSTALL_GUIDE.md',
+DIST = ['README.md','README.ru.md','docs/HOW_IT_WORKS.md','docs/CLEAN_INSTALL_GUIDE.md',
         'docs/RESCUE_CAPABILITIES.md','docs/README_RESCUE_MATRIX_SNIPPET.md',
         'packaging/zebra_doctor.py','packaging/zmap_tools.py',
         'packaging/zebra_inspector.py','packaging/zebra-v100-inspector.desktop',
         'packaging/verify-clean-install.sh','packaging/open-inputs.sha256','packaging/99-zebra-v100-headless.rules',
-        'packaging/install.sh','packaging/uninstall.sh','packaging/zebra-v100.service','packaging/qualify.py',
+        'packaging/install.sh','packaging/upgrade.sh','packaging/uninstall.sh','packaging/zebra-v100.service','packaging/qualify.py',
         'packaging/stage.py','packaging/release.py','packaging/bin/zebra-v100','packaging/tests']
 
 

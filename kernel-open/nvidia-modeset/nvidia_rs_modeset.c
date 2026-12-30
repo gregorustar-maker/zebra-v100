@@ -3611,7 +3611,8 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 				continue;
 			wctrl = dev->disp_bar0 + 0x10000U + i * NV_UDISP_CHANNEL_STRIDE;
 			for (tries = 0; tries < 4000U; tries++) {
-				if (readl(wctrl + 0x004U) == dev->win_put[i])
+				u32 get = readl(wctrl + 0x004U);
+				if (get == U32_MAX || get == dev->win_put[i])
 					break;
 				udelay(5);
 			}
@@ -3620,7 +3621,8 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 						    i, dev->win_put[i], readl(wctrl + 0x004U));
 		}
 		for (i = 0; i < 4000; i++) {
-			if (readl(dev->disp_bar0 + 0x004U) == dev->core_put)
+			u32 get = readl(dev->disp_bar0 + 0x004U);
+			if (get == U32_MAX || get == dev->core_put)
 				break;
 			udelay(5);
 		}
@@ -5325,6 +5327,7 @@ static bool nvdisp_pb_make_room(void __iomem *ch_ctrl,
 		 * [0 .. need_bytes + 16] before writing JUMP_0 or mutating *put. */
 		for (tries = 0; tries < 4000; tries++) {
 			u32 get = readl(ch_ctrl + 0x004U);
+			if (get == U32_MAX) return false;
 
 			if (get != 0xffffffffU && get <= *put && get > need_bytes + 16U) {
 				ready = true;
@@ -5350,6 +5353,7 @@ static bool nvdisp_pb_make_room(void __iomem *ch_ctrl,
 	ready = false;
 	for (tries = 0; tries < 4000; tries++) {
 		u32 get = readl(ch_ctrl + 0x004U);
+			if (get == U32_MAX) return false;
 
 		if (get != 0xffffffffU) {
 			/* Free space ahead of put: (RING_BYTES - put + get) % RING_BYTES.
@@ -5398,7 +5402,9 @@ static inline void nvdisp_pb_kickoff(void __iomem *ch_ctrl, u32 put_byte_off)
 static bool nvdisp_poll_eq(void __iomem *reg, u32 want, u32 tries)
 {
 	while (tries--) {
-		if (readl(reg) == want)
+		u32 value = readl(reg);
+		if (value == U32_MAX) return false;
+		if (value == want)
 			return true;
 		usleep_range(200, 500);
 	}
@@ -11940,7 +11946,10 @@ static long nv_rs_modeset_check_lut_notifier(struct nv_rs_modeset_file *f,
 		kms_close_device(kms_dev);
 		return -ENODEV;
 	}
-	done = (readl(kms_dev->disp_bar0 + 0x000U) == readl(kms_dev->disp_bar0 + 0x004U)) ? 1u : 0u;
+	{
+		u32 put = readl(kms_dev->disp_bar0 + 0x000U);
+		done = put != U32_MAX && put == readl(kms_dev->disp_bar0 + 0x004U);
+	}
 	mutex_unlock(&nv_rs_kms_lock);
 	kms_close_device(kms_dev);
 	if (copy_to_user((u8 __user *)(uintptr_t)p->address + 16u, &done, sizeof(done)))

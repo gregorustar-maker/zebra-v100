@@ -459,7 +459,11 @@ fn bus_flush<I: Io>(io: &mut I, policy: Invalidate) -> Result<(), NvStatus> {
     io.timeout_start(bar2_setup::Wait::Flush);
     io.write32(FLUSH, 1)?;
     let mut last = NvStatus::OK;
-    while io.read32(FLUSH)? & 3 != 0 {
+    let mut polls = crate::gpu::bar0_poll::HostBudget::new();
+    while crate::gpu::bar0_poll::status_word(io.read32(FLUSH)?)? & 3 != 0 {
+        if !polls.take() {
+            return Err(crate::rmapi::status::TIMEOUT.into());
+        }
         if last == bar2_setup::TIMEOUT {
             io.read32(FLUSH)?;
             io.read32(FLUSH)?;
@@ -2271,7 +2275,7 @@ fn read_bind_register<I: Io>(
     policy: Invalidate,
 ) -> Result<u32, NvStatus> {
     let word = io.read32(register)?;
-    if policy == Invalidate::Checked && is_pri_error(word) {
+    if word == u32::MAX || (policy == Invalidate::Checked && is_pri_error(word)) {
         return Err(INVALID_STATE);
     }
     Ok(word)
@@ -2280,7 +2284,11 @@ fn read_bind_register<I: Io>(
 fn wait_for_bind<I: Io>(io: &mut I, policy: Invalidate) -> Result<bool, NvStatus> {
     io.bind_timeout_start();
     let mut last = NvStatus::OK;
+    let mut polls = crate::gpu::bar0_poll::HostBudget::new();
     loop {
+        if !polls.take() {
+            return Err(crate::rmapi::status::TIMEOUT.into());
+        }
         let word = read_bind_register(io, BIND_STATUS, policy)?;
         if word & BAR1_BIND_BUSY == 0 {
             return Ok(true);

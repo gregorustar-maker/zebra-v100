@@ -13,6 +13,31 @@ pub const fn is_pri_fault_word(v: u32) -> bool {
     v == u32::MAX || (v & 0xfff0_0000) == 0xbad0_0000
 }
 
+/// Control registers only. A payload (e.g. ROM padding) can legally be MAX.
+#[inline]
+pub(crate) fn status_word(word: u32) -> Result<u32, NvStatus> {
+    if word == u32::MAX {
+        return Err(super::stage::GPU_IS_LOST);
+    }
+    Ok(word)
+}
+
+/// Independent second stop condition for callbacks with frozen clocks.
+pub(crate) struct HostBudget(u32);
+impl HostBudget {
+    pub(crate) const fn new() -> Self {
+        Self(1_000_000)
+    }
+    #[inline]
+    pub(crate) fn take(&mut self) -> bool {
+        if self.0 == 0 {
+            return false;
+        }
+        self.0 -= 1;
+        true
+    }
+}
+
 /// Polls a register through `read` until `ready(word)` returns `true`.
 ///
 /// - Returns `Err(NvStatus::INVALID_ARGUMENT)` immediately when `max_iters == 0`
@@ -42,7 +67,7 @@ where
         return Err(NvStatus::INVALID_ARGUMENT);
     }
     for iter in 0..max_iters {
-        let val = read()?;
+        let val = status_word(read()?)?;
         if ready(val) {
             return Ok(val);
         }

@@ -1210,3 +1210,15 @@ fn gather_copy_engine_branch_matches_nv016753rm() {
     let st_err = gather(&mut io, &regions, props, &mut desc, &mut shadow_buf).unwrap();
     assert_eq!(st_err, NvStatus(0x56));
 }
+
+#[test]
+fn surprise_down_acr_bind_stops_before_ack() {
+    let mut io = Model::default();
+    let falcon = gv100_sec2(BOOT0);
+    io.reads.insert(falcon.base + IRQSTAT, vec![u32::MAX]);
+    assert_eq!(
+        bind_wait(&mut io, &falcon, true),
+        Err(Error::Provider(crate::gpu::stage::GPU_IS_LOST))
+    );
+    assert_eq!(io.trace.len(), 2);
+}

@@ -4,19 +4,19 @@ version = 4
 
 [[package]]
 name = "nv-rs-abi"
-version = "1.1.0"
+version = "1.1.1"
 
 [[package]]
 name = "nv-rs-core"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "nv-rs-abi",
 ]
 
 [[package]]
 name = "nv-rs-rmapi-probe"
-version = "1.1.0"
+version = "1.1.1"
 
 [[package]]
 name = "nvdriver-tune"
-version = "1.1.0"
+version = "1.1.1"

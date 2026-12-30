@@ -90,6 +90,17 @@ fn original_instruction_vectors_preserve_reads_values_recovery_and_wrapping() {
             ..state()
         };
         let mut backend = Backend::new(vector.reads);
+        // A dead endpoint intentionally diverges from the historical recovery trace.
+        if let Some(first) = vector.reads.iter().position(|&(_, v)| v == u32::MAX) {
+            assert_eq!(
+                read_time_ns(&mut backend, &mut state, limit(100)),
+                Err(Error::Unavailable(crate::gpu::stage::GPU_IS_LOST))
+            );
+            assert_eq!(backend.consumed, first + 1);
+            assert_eq!(state.error_count_2514, vector.initial_error);
+            assert!(backend.calls.iter().all(|&(op, _)| op == 3));
+            continue;
+        }
         let sample = read_time_ns(&mut backend, &mut state, limit(100)).unwrap();
         assert_eq!(sample.original_value(), vector.value);
         assert_eq!(state.error_count_2514, vector.final_error);
@@ -179,6 +190,17 @@ fn original_low_reader_vectors_fall_back_without_masking_invalid_time() {
             ..state()
         };
         let mut backend = Backend::new(vector.reads);
+        // A dead endpoint intentionally diverges from the historical recovery trace.
+        if let Some(first) = vector.reads.iter().position(|&(_, v)| v == u32::MAX) {
+            assert_eq!(
+                read_time_lo_ns(&mut backend, &mut state, limit(100)),
+                Err(Error::Unavailable(crate::gpu::stage::GPU_IS_LOST))
+            );
+            assert_eq!(backend.consumed, first + 1);
+            assert_eq!(state.error_count_2514, vector.initial_error);
+            assert!(backend.calls.iter().all(|&(op, _)| op == 3));
+            continue;
+        }
         let result = read_time_lo_ns(&mut backend, &mut state, limit(100)).unwrap();
         assert_eq!(result.original_value(), vector.value);
         assert_eq!(state.error_count_2514, vector.final_error);

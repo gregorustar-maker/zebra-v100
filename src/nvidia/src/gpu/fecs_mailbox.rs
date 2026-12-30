@@ -165,10 +165,15 @@ pub fn wait<I: WaitIo>(io: &mut I, request: Request) -> Result<Completion, Error
     io.start_timer(request.timing.window())
         .map_err(Error::Unavailable)?;
     let mut timeout = NvStatus::OK;
+    let mut polls = crate::gpu::bar0_poll::HostBudget::new();
     loop {
+        if !polls.take() {
+            return Err(Error::Register(TIMEOUT));
+        }
         let value = io
             .read32(MAILBOX_BASE + request.index * 4)
             .map_err(Error::Register)?;
+        let value = super::bar0_poll::status_word(value).map_err(Error::Register)?;
         let evaluation = evaluate(value, request.success, request.failure);
         if let Some((side, operation)) = evaluation.invalid {
             io.invalid_condition(side, operation)

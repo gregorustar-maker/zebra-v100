@@ -5419,6 +5419,11 @@ pub struct UvmCpuDmaSlot {
 }
 
 impl UvmCpuDmaSlot {
+    /// Read-only removal preflight under the CPU DMA ledger lock.
+    pub fn maps_device(&self, dev: usize) -> bool {
+        self.occupied && self.rec.dev == dev
+    }
+
     /// Builds a slot ready to be appended and linked via [`UvmCpuDmaLedger::link_appended`].
     pub const fn new_pending(rec: UvmCpuDmaRecord) -> Self {
         Self {

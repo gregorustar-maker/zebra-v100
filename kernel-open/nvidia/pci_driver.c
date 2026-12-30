@@ -148,6 +148,7 @@ static DECLARE_WAIT_QUEUE_HEAD(nv_rs_sriov_drain_wq);
 
 struct nv_rs_sriov_disable_work {
     struct delayed_work dwork;
+    unsigned int attempts;
     struct list_head node;
     struct pci_dev *pdev;
 };
@@ -224,6 +225,7 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
         dev_info(&pdev->dev, "nvdriver: ignoring probe of SR-IOV virtual function\n");
         return -ENODEV;
     }
+    if (nv_rs_gpu_owner_retiring(nv_rs_pdev_gpu_id(pdev))) return -EBUSY;
     error = nv_rs_pci_open(pdev, &lease);
     if (error) return error;
     nv_rs_sriov_maybe_unhide_msix(pdev);
@@ -325,6 +327,10 @@ static void nv_rs_sriov_disable_work_fn(struct work_struct *work)
      * until we acquire device_lock and decide whether disable is needed.
      * Never hold device_lock across pci_disable_sriov()/sriov_del_vfs(). */
     if (!device_trylock(&pdev->dev)) {
+        if (dw->attempts++ >= 100 || pci_channel_offline(pdev) || system_state > SYSTEM_RUNNING) {
+            dev_warn(&pdev->dev, "nvidia_rs: deferred VF disable abandoned; inspect VF state before rebind\n");
+            goto done;
+        }
         queue_delayed_work(nv_rs_sriov_wq, &dw->dwork, msecs_to_jiffies(10));
         return;
     }
@@ -342,6 +348,7 @@ static void nv_rs_sriov_disable_work_fn(struct work_struct *work)
         }
     }
 
+done:
     mutex_lock(&nv_rs_sriov_guard_lock);
     list_del(&dw->node);
     mutex_unlock(&nv_rs_sriov_guard_lock);
@@ -356,11 +363,16 @@ static void nv_rs_remove(struct pci_dev *pdev)
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
 
+    bool lost = nv_rs_gpu_owner_begin_stop(owner, false);
+
     /* A GPU unplugged during system sleep gets no resume callback: without this its closed gate would never open. */
     nv_rs_gate_open(&pdev->dev);
     if (!owner) return;
 #ifdef CONFIG_PM
-    if (nv_rs_rtd3_active()) {
+    if (nv_rs_rtd3_active() && lost) {
+        pm_runtime_get_noresume(&pdev->dev);
+        pm_runtime_dont_use_autosuspend(&pdev->dev);
+    } else if (nv_rs_rtd3_active()) {
         pm_runtime_get_sync(&pdev->dev);
         pm_runtime_forbid(&pdev->dev);
         pm_runtime_dont_use_autosuspend(&pdev->dev);
@@ -404,7 +416,7 @@ static void nv_rs_remove(struct pci_dev *pdev)
      * open in BOOTING cannot publish ACTIVE via LeaveActive after ga10x::end. */
     nv_rs_gpu_owner_unregister_open(owner);
     /* Removed while it sleeps: drops what was saved, so that the teardown below finds the GPU. */
-    if (nv_rs_ga10x_asleep(nv_rs_pdev_gpu_id(pdev)))
+    if (!lost && nv_rs_ga10x_asleep(nv_rs_pdev_gpu_id(pdev)))
         (void)nv_rs_ga10x_sleep_restore(nv_rs_pdev_gpu_id(pdev), false);
     nv_rs_ga10x_sleep_reserve(nv_rs_pdev_gpu_id(pdev), false);
     nv_rs_rmapi_node_gpu_remove(pdev);
@@ -421,11 +433,15 @@ static void nv_rs_remove(struct pci_dev *pdev)
         }
     }
 #endif
-    /* Ensure any runtime worker and any remaining diagnostic GA10x or native
-     * GSP-RM session are torn down under nv_rs_rmapi_node_lock BEFORE
-     * nv_rs_gpu_owner_remove() retires PCI access. */
+    nv_rs_gpu_owner_finish_remove(owner);
+}
+
+/* The binding or its deferred join still owns the original PCI lease. */
+void nv_rs_pci_finish_remove(struct nv_rs_gpu_owner *owner, int stop_err)
+{
+    struct nv_rs_pci *pci = nv_rs_gpu_owner_pci_get(owner);
+    struct pci_dev *pdev = nv_rs_pci_pdev(pci);
     {
-        int stop_err = nv_rs_gpu_owner_runtime_stop(owner);
         u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
         int clean_err = nv_rs_gpu_pm_suspend_cleanup(gpu_id, true);
         nv_rs_rmapi_node_release_power_slot(gpu_id);
@@ -440,27 +456,18 @@ static void nv_rs_remove(struct pci_dev *pdev)
         /* A teardown that failed may have left the firmware able to keep writing through the
          * ctxdmas it still owns.  Parked display buffers of this GPU must then not be returned to
          * the allocator, including by the drain that runs when this module unloads. */
-        (void)nv_rs_modeset_dma_note_gpu_quiescence(gpu_id, clean_err == 0);
+        (void)nv_rs_modeset_dma_note_gpu_quiescence(gpu_id, !nv_rs_pci_io_blocked(pci) && !stop_err && !clean_err);
     }
 #ifndef NV_RS_PCI_TEST_EDU
-    {
-        struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
-
-        if (lease) {
-            if (!nv_rs_rmapi_defer_pci_dma_unmap(lease))
-                nv_rs_rmapi_unmap_pci_dma(lease);
-            nv_rs_pci_put(lease);
-        }
+    if (!nv_rs_rmapi_defer_pci_dma_unmap(pci)) {
+        if (nv_rs_pci_unmap_needs_drain(pci) && nv_rs_rmapi_has_device_mappings(pci))
+            nv_rs_gpu_owner_hold_unmap(owner);
+        else
+            nv_rs_rmapi_unmap_pci_dma(pci);
     }
 #endif
-    {
-        struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
-
-        if (lease) {
-            nv_rs_pci_pm_holds_retire_all(lease);
-            nv_rs_pci_put(lease);
-        }
-    }
+    nv_rs_pci_pm_holds_retire_all(pci);
+    nv_rs_pci_put(pci);
     nv_rs_gpu_owner_remove(owner);
     nv_rs_open_trace("remove-exit");
 }
@@ -642,6 +649,10 @@ static int nv_rs_pm_suspend_alive(struct pci_dev *pdev,
     int stop_err, clean_err;
 
     stop_err = nv_rs_gpu_owner_runtime_stop(owner);
+    if (stop_err == -ETIMEDOUT) {
+        nv_rs_pci_put(lease);
+        return stop_err;
+    }
     clean_err = nv_rs_gpu_pm_suspend_cleanup(gpu_id, false);
     if (stop_err)
         dev_warn(&pdev->dev, "runtime worker teardown reported error during PM suspend (%d)\n",
@@ -1069,9 +1080,12 @@ static int nv_rs_pm_resume_saved(struct device *dev, struct pci_dev *pdev, struc
 
 static void nv_rs_pm_restart_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(nv_rs_pm_restart_work, nv_rs_pm_restart_fn);
+static atomic_t restart_attempts = ATOMIC_INIT(0);
 
 static void nv_rs_pm_restart_later(void)
 {
+    if (system_state > SYSTEM_RUNNING || atomic_read(&restart_attempts) >= 5)
+        return;
     queue_delayed_work(system_freezable_wq, &nv_rs_pm_restart_work, msecs_to_jiffies(5000));
 }
 
@@ -1087,7 +1101,7 @@ static void nv_rs_pm_resume_last(struct device *dev, struct pci_dev *pdev, struc
 
     if (nv_rs_pm_resume_saved(dev, pdev, owner) == 0 || !nv_rs_ga10x_asleep(gpu_id))
         return;
-    dev_err(dev, "the GPU does not power on: its programs are lost, and it is tried again until it does\n");
+    dev_err(dev, "GPU did not power on; scheduling bounded recovery\n");
     nv_rs_ga10x_sleep_discard(gpu_id);
     nv_rs_rmapi_fail_user_mappings(gpu_id);
     nv_rs_pm_restart_later();
@@ -1143,11 +1157,15 @@ static int nv_rs_pm_restart_one(struct device *dev, void *blocked)
     struct pci_dev *pdev = to_pci_dev(dev);
     struct nv_rs_gpu_owner *owner;
 
-    device_lock(dev);
+    if (!device_trylock(dev)) {
+        *(bool *)blocked = true;
+        return 0;
+    }
     owner = pci_get_drvdata(pdev);
     if (owner) {
-        if (nv_rs_ga10x_asleep(nv_rs_pdev_gpu_id(pdev)) ? !nv_rs_pm_restart_asleep(dev, pdev, owner)
-                                                        : !nv_rs_pm_restart_blocked(dev, owner, false))
+        if (!pci_channel_offline(pdev) &&
+            (nv_rs_ga10x_asleep(nv_rs_pdev_gpu_id(pdev)) ? !nv_rs_pm_restart_asleep(dev, pdev, owner)
+                                                         : !nv_rs_pm_restart_blocked(dev, owner, false)))
             *(bool *)blocked = true;
         nv_rs_gate_open(dev);
     }
@@ -1161,8 +1179,11 @@ static void nv_rs_pm_restart_fn(struct work_struct *work)
     bool blocked = false;
 
     (void)work;
+    atomic_inc(&restart_attempts);
     if (driver_for_each_device(&nv_rs_driver.driver, NULL, &blocked, nv_rs_pm_restart_one) || blocked)
         nv_rs_pm_restart_later();
+    else
+        atomic_set(&restart_attempts, 0);
 }
 
 /* Around a sleep, while the programs are not frozen. Before it: allocates the memory for what will be saved, and lets
@@ -1212,9 +1233,10 @@ static int nv_rs_pm_notify(struct notifier_block *block, unsigned long event, vo
 
     (void)block;
     (void)data;
-    if (prepare)
+    if (prepare) {
         cancel_delayed_work_sync(&nv_rs_pm_restart_work);
-    else if (event != PM_POST_SUSPEND && event != PM_POST_HIBERNATION)
+        atomic_set(&restart_attempts, 0);
+    } else if (event != PM_POST_SUSPEND && event != PM_POST_HIBERNATION)
         return NOTIFY_DONE;
     error = driver_for_each_device(&nv_rs_driver.driver, NULL, prepare ? &nv_rs_driver : NULL, nv_rs_pm_quiesce);
     nv_rs_pm_image_made = false;
@@ -1512,22 +1534,23 @@ static const struct dev_pm_ops nv_rs_pm_ops = {
 };
 #endif /* CONFIG_PM */
 
-/* Match stock 580.178.04 nv_pci_shutdown (nvidia/nv-pci.c:786-816): detach
- * modeset first (nvidia_modeset_remove), keep Bus Master enabled while the
- * bounded runtime-worker stop cleanly unloads any active GSP session, then
- * clear Bus Master Enable once the stop completes or its deadline expires. */
-extern bool nv_rs_modeset_unregister_gpu(u32 gpu_id);
+/* Terminal notification, not unbind. Never join arbitrary modeset clients,
+ * retry DMA, or wait for the owner count from this callback. */
 static void nv_rs_shutdown(struct pci_dev *pdev)
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
-    if (owner) {
-        /* shutdown does not wait for modeset opens: stock nv_pci_shutdown calls nv_pci_remove_helper with
-         * block_if_gpu_in_use = false (615.71.09 nv-pci.c:2739, 2985) */
-        (void)nv_rs_modeset_unregister_gpu(nv_rs_pdev_gpu_id(pdev));
-        (void)nv_rs_gpu_owner_runtime_stop_bounded(owner, 3000);
-    }
+    u16 cmd;
+
+    if (!owner || nv_rs_gpu_owner_begin_stop(owner, true))
+        return;
+    if (!nv_rs_gpu_owner_runtime_stop_bounded(owner, 3000))
+        dev_warn(&pdev->dev, "nvidia_rs: shutdown worker retained\n");
+    if (pci_channel_offline(pdev) || !pci_device_is_present(pdev))
+        return;
     pci_clear_master(pdev);
-    udelay(1);
+    if (pci_read_config_word(pdev, PCI_COMMAND, &cmd) || cmd == U16_MAX ||
+        (cmd & PCI_COMMAND_MASTER))
+        dev_warn(&pdev->dev, "nvidia_rs: shutdown MASTER clear unconfirmed\n");
 }
 
 static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
@@ -1539,7 +1562,11 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
     /* Contain DMA immediately before waiting on the runtime worker, bound the
      * wait so PCIe AER receives the recovery decision promptly, and reassert
      * Bus Master clear afterward in case an in-flight bring-up re-enabled it. */
-    pci_clear_master(pdev);
+    if (state == pci_channel_io_perm_failure) {
+        if (owner) nv_rs_gpu_owner_begin_stop(owner, true);
+        return PCI_ERS_RESULT_DISCONNECT;
+    }
+    if (!pci_channel_offline(pdev)) pci_clear_master(pdev);
     if (owner) {
         nv_rs_gpu_owner_set_aer_recovering(owner, true);
         if (nv_rs_gpu_owner_trylock_diagnostic_open(owner)) {
@@ -1553,9 +1580,7 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
         }
         worker_stopped = nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000);
     }
-    pci_clear_master(pdev);
-    if (state == pci_channel_io_perm_failure)
-        return PCI_ERS_RESULT_DISCONNECT;
+    if (!pci_channel_offline(pdev)) pci_clear_master(pdev);
     /* Refuse slot reset if the runtime worker did not retire before the
      * deadline so the PCI core never resets the device while the worker can
      * still issue MMIO or re-enable Bus Master. */
@@ -1850,9 +1875,9 @@ void nv_rs_pci_driver_unregister(void)
     (void)unregister_pm_notifier(&nv_rs_pm_notifier);
     cancel_delayed_work_sync(&nv_rs_pm_restart_work);
 #endif
-    nv_rs_rmapi_stop_backing_reclaim();
     nv_rs_platform_driver_unregister();
     pci_unregister_driver(&nv_rs_driver);
+    nv_rs_rmapi_stop_backing_reclaim();
     nv_rs_gsp_clk_override_exit();
     nv_rs_laptop_tgp_exit();
     nv_rs_acpi_power_exit();

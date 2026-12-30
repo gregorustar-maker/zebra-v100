@@ -409,12 +409,16 @@ static bool zebra_sector_page(void __iomem *b, u32 pfn, bool verify, u32 inv)
     return false;
 }
 
+static bool zebra_live(struct nv_rs_pci *p)
+{
+    return !nv_rs_pci_io_blocked(p) && readl(p->bar0) == 0x140000a1;
+}
+
 static bool zebra_sector_window(struct nv_rs_pci *p, u32 saved, u32 mib)
 {
     void __iomem *b = p->bar0;
     u32 w = (saved & 0xfc000000U) | (mib << 4);
-    if (pci_dev_is_disconnected(p->pdev) || fatal_signal_pending(current) ||
-        readl(b) != 0x140000a1)
+    if (!zebra_live(p) || fatal_signal_pending(current))
         return false;
     writel(w, b + Z_WINDOW);
     return readl(b + Z_WINDOW) == w;
@@ -434,6 +438,7 @@ static noinline int zebra_fastcheck(struct nv_rs_pci *p, struct zebra_entry *e, 
             if (!zebra_sector_window(p, saved, m))
                 return -EIO;
             for (off = 0; off < Z_MIB; off += 32) {
+                if (!(off & 4095) && !zebra_live(p)) return -ENODEV;
                 void __iomem *s = p->bar0 + Z_PRAMIN + off;
                 u64 pa = ((u64)m << 20) + off;
                 for (k = 0; k < 32; k += 4) {
@@ -476,6 +481,7 @@ static noinline int zebra_sector_scan(struct nv_rs_pci *p, unsigned long *bad,
                 pf = (m << 8) | k;
                 if (test_bit(pf, bad))
                     continue;
+                if (!zebra_live(p)) return -ENODEV;
                 if (zebra_sector_page(b, pf, rd, 0)) {
                     __set_bit(pf, bad);
                     if (n < 4)
@@ -535,6 +541,7 @@ static noinline int zebra_sector_scan(struct nv_rs_pci *p, unsigned long *bad,
                         ++n;
                         continue;
                     }
+                    if (!zebra_live(p)) return -ENODEV;
                     if (zebra_sector_page(b, pf, rd, inv)) {
                         __set_bit(pf, bad);
                         ++hits;
@@ -639,6 +646,7 @@ static noinline int zebra_build(struct nv_rs_pci *p, struct zebra_entry *e)
         count = nv_rs_zebra_read_pbl(p, retired, ARRAY_SIZE(retired), e->pfns);
         mutex_unlock(&zebra_prom_lock);
     }
+    if (!zebra_live(p)) return -ENODEV;
     e->pbl = count;
     if (count > (int)ARRAY_SIZE(retired))
         return -EIO; /* decoder contract violation, not a PROM read error */
@@ -658,8 +666,10 @@ static noinline int zebra_build(struct nv_rs_pci *p, struct zebra_entry *e)
     for (m = 2; m <= 4; m += 2) {
         writel(m, b + 0x100cd4);
         first = readl(b + 0x100cd4);
+        if (first == U32_MAX || !zebra_live(p)) return -ENODEV;
         writel(m + 1, b + 0x100cd4);
         last = readl(b + 0x100cd4);
+        if (last == U32_MAX) return -ENODEV;
         dev_info(&p->pdev->dev, "zebra WPR%u info=%08x,%08x\n", m / 2, first, last);
         if ((first & 15) != m || (last & 15) != m + 1 || first >> 20 == 0xbad || last >> 20 == 0xbad)
             return -EIO;
@@ -705,7 +715,7 @@ static noinline int zebra_build(struct nv_rs_pci *p, struct zebra_entry *e)
                     u32 window, stride;
                     m = pass ? limit - 1 - step : step;
                     window = (saved & 0xfc000000U) | (m << 4);
-                    if (pci_dev_is_disconnected(p->pdev) || fatal_signal_pending(current))
+                    if (!zebra_live(p) || fatal_signal_pending(current))
                         goto out;
                     writel(window, b + Z_WINDOW);
                     if (readl(b + Z_WINDOW) != window)
@@ -714,6 +724,7 @@ static noinline int zebra_build(struct nv_rs_pci *p, struct zebra_entry *e)
                      * including the PBL-rich region near the top. */
                     stride = (m < 32 || (m >= limit/2 && m < limit/2 + 32) || m >= limit - 96) ? 32 : 256;
                     for (off = 0; off < Z_MIB; off += stride) {
+                        if (!(off & 4095) && !zebra_live(p)) return -ENODEV;
                         u64 addr = ((u64)m << 20) + off;
                         u32 want = zebra_word(addr, pass ? U32_MAX : 0);
                         /* Only WPRs are premarked. Do not suppress the
@@ -797,6 +808,7 @@ merge:
              clean4, clean64, e->total, bad_mib[0], bad_mib[1]);
     rc = clean64 >= 32768 ? 0 : -ENOSPC;
 out:
+    if (!zebra_live(p)) return -ENODEV;
     if (e->from_cache)
         return rc; /* no PRAMIN writes on HIT */
     writel(saved, b + Z_WINDOW);
@@ -825,6 +837,7 @@ static int zebra_prepare(struct nv_rs_pci *p)
     /* In addition to the 8 MiB PRAMIN check, require safe ECC_CTL access. */
     if (p->length < 0x9a0510 || IS_ENABLED(CONFIG_CPU_BIG_ENDIAN) || BITS_PER_LONG != 64)
         return -ENODEV;
+    if (!zebra_live(p)) return -ENODEV;
     fb = readl(p->bar0 + 0x100ce0);
     ltc = readl(p->bar0 + 0x12006c);
     pfns = zebra_geometry(fb, ltc);
@@ -838,6 +851,7 @@ static int zebra_prepare(struct nv_rs_pci *p)
         use_ecid = nv_rs_zebra_read_serial(p, serial, false) != 0;
         mutex_unlock(&zebra_prom_lock);
     }
+    if (!zebra_live(p)) return -ENODEV;
     if (use_ecid) {
         if (nv_rs_zebra_read_serial(p, serial, true)) {
             dev_err(&d->dev, "Zebra V100 neither InfoROM OBD nor silicon fuse identity available\n");
@@ -868,7 +882,8 @@ static int zebra_prepare(struct nv_rs_pci *p)
         e->force = true;
     if (!e->from_cache)
         dev_info(&d->dev, "Zebra V100 cache MISS serial=%s MiB=%u LTC=%u\n", serial, pfns >> 8, ltc & 31);
-    rc = zebra_build(p, e);
+    rc = zebra_live(p) ? zebra_build(p, e) : -ENODEV;
+    if (!zebra_live(p)) rc = -ENODEV;
     if (rc) {
         if (rc == -EIO && !e->from_cache)
             dev_err(&d->dev, "Zebra V100 calibration I/O failure serial=%s\n", serial);

@@ -662,7 +662,8 @@ fn wait_dmatrf(
 ) -> Result<(), NvStatus> {
     let polls = max_polls.max(1);
     for _ in 0..polls {
-        let v = io.read32(regs.reg_base + flcn_off::DMATRFCMD)?;
+        let v =
+            crate::gpu::bar0_poll::status_word(io.read32(regs.reg_base + flcn_off::DMATRFCMD)?)?;
         if wait_idle {
             if (v & flcn_off::DMATRFCMD_IDLE) != 0 {
                 return Ok(());
@@ -924,7 +925,9 @@ pub fn wait_gsp_processor_suspended(
 ) -> Result<(), NvStatus> {
     let polls = max_polls.max(1);
     for _ in 0..polls {
-        let mb0 = io.read32(FalconRegs::GA102_GSP.reg_base + flcn_off::MAILBOX0)?;
+        let mb0 = crate::gpu::bar0_poll::status_word(
+            io.read32(FalconRegs::GA102_GSP.reg_base + flcn_off::MAILBOX0)?,
+        )?;
         if mb0 == LIBOS_INTERRUPT_PROCESSOR_SUSPENDED {
             return Ok(());
         }
@@ -1145,7 +1148,8 @@ fn execute_core_resume_ga102_inner<I: RegisterIo>(
         start_falcon_cpu_tu102(io, sec2)?;
         let mut reloaded = false;
         for _ in 0..400_000u32 {
-            let s14 = io.read32(NV_PGC6_BSI_SECURE_SCRATCH_14)?;
+            let s14 =
+                crate::gpu::bar0_poll::status_word(io.read32(NV_PGC6_BSI_SECURE_SCRATCH_14)?)?;
             if (s14 & NV_PGC6_BSI_SECURE_SCRATCH_14_RELOAD_DONE) != 0 {
                 reloaded = true;
                 break;

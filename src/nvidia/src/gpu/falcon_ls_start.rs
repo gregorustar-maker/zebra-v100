@@ -827,9 +827,18 @@ pub fn sec2_unload<S: Io>(
             // OBJSEC2+258, _nv055947rm(gpu, sec2, 0).
             let mut timeout = io.timeout_start(0, 0)?;
             let mut status = NvStatus::OK;
+            let mut polls = crate::gpu::bar0_poll::HostBudget::new();
             loop {
-                let control = io.read32(falcon.falcon.base.wrapping_add(flcn::CPUCTL))?;
-                if control & flcn::CPUCTL_HALTED != 0 || status == TIMEOUT {
+                if !polls.take() {
+                    return Err(crate::rmapi::status::TIMEOUT.into());
+                }
+                let control = crate::gpu::bar0_poll::status_word(
+                    io.read32(falcon.falcon.base.wrapping_add(flcn::CPUCTL))?,
+                )?;
+                if status != NvStatus::OK {
+                    return Err(status.into());
+                }
+                if control & flcn::CPUCTL_HALTED != 0 {
                     break;
                 }
                 io.yield_now()?;

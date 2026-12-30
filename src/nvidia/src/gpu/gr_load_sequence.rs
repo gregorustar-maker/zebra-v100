@@ -316,19 +316,32 @@ pub fn wait_idle<I: Io>(io: &mut I, inputs: &Idle) -> Result<NvStatus, Error<I::
     }
     let mut busy = false;
     let mut check = NvStatus::OK;
+    let mut polls = crate::gpu::bar0_poll::HostBudget::new();
     loop {
-        io.read(0x400700).map_err(Error::Unavailable)?;
+        if !polls.take() {
+            return Ok(TIMEOUT);
+        }
+        if io.read(0x400700).map_err(Error::Unavailable)? == u32::MAX {
+            return Ok(super::stage::GPU_IS_LOST);
+        }
         // A failed query is logged and leaves the earlier answer in place.
         if let Ok(answer) = io.engine_busy().map_err(Error::Unavailable)? {
             busy = answer;
         }
         let current = io.read(0x409b00).map_err(Error::Unavailable)?;
         // Graphics+d10 _nv033245rm: PMC enable bit 12.
-        let enabled = io.read(0x200).map_err(Error::Unavailable)? >> 12 & 1 != 0;
+        let pmc = io.read(0x200).map_err(Error::Unavailable)?;
+        if current == u32::MAX || pmc == u32::MAX {
+            return Ok(super::stage::GPU_IS_LOST);
+        }
+        let enabled = pmc >> 12 & 1 != 0;
         if current & 0x8000_0000 == 0 || !enabled {
             return Ok(NvStatus::OK);
         }
         let pending = io.read(0x40060c).map_err(Error::Unavailable)?;
+        if pending == u32::MAX {
+            return Ok(super::stage::GPU_IS_LOST);
+        }
         if pending & 1 == 0 && !busy {
             return Ok(NvStatus::OK);
         }
@@ -341,6 +354,9 @@ pub fn wait_idle<I: Io>(io: &mut I, inputs: &Idle) -> Result<NvStatus, Error<I::
             return Ok(NvStatus::OK);
         }
         check = io.timeout_check(0xb3f).map_err(Error::Unavailable)?;
+        if check != NvStatus::OK && check != TIMEOUT {
+            return Ok(check);
+        }
         io.idle_wait_trace().map_err(Error::Unavailable)?;
     }
 }

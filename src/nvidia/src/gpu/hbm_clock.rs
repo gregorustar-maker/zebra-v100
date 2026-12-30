@@ -433,6 +433,7 @@ fn program_coeff_guarded<R: RegisterIo>(
             }
             match safe_read(io, fbpa_cfg(i)) {
                 Some(cfg) if (cfg & CFG_PLL_LOCK) != 0 => {}
+                None => return Err(ProgramCoeffErr::WriteOrLock),
                 _ => {
                     all_locked = false;
                     break;
@@ -2835,6 +2836,7 @@ fn program_coeff_for_profile(
             let site = profile.sites[idx];
             match safe_read(io, profile.site_cfg(site)) {
                 Some(cfg) if (cfg & CFG_PLL_LOCK) != 0 => {}
+                None => return None,
                 _ => {
                     all_locked = false;
                     break;

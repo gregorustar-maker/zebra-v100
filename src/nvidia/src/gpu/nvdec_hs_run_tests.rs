@@ -867,3 +867,15 @@ fn quadro_gv100_vpr_enabled_predicate_reads_fuse_2167c_and_runs_scrubber() {
     assert!(io.trace.iter().any(|entry| entry == "fu:2167c"));
     assert!(io.trace.iter().any(|entry| entry == "r:2167c:1"));
 }
+
+#[test]
+fn surprise_down_falcon_never_fakes_halt() {
+    let mut io = Model::default();
+    let falcon = Falcon::gv100_nvdec(BOOT0);
+    io.reads.insert(falcon.base + CPUCTL, vec![u32::MAX]);
+    assert_eq!(
+        wait_halt_for(&mut io, &falcon, 0, 0),
+        Err(Error::from(crate::gpu::stage::GPU_IS_LOST))
+    );
+    assert_eq!(io.trace.len(), 2);
+}

@@ -127,7 +127,7 @@ int nv_rs_gsp_radix3_alloc(struct nv_rs_pci *pci, const u8 *fw_bytes,
 	*out_handle = NULL;
 	if (!nv_rs_pci_get(pci))
 		return -ENODEV;
-	if (nv_rs_pci_is_removed(pci)) {
+	if (nv_rs_pci_io_blocked(pci)) {
 		nv_rs_pci_put(pci);
 		return -ENODEV;
 	}
@@ -323,7 +323,7 @@ int nv_rs_gsp_queue_alloc(struct nv_rs_pci *pci, u32 cmdq_bytes,
 
 	if (!nv_rs_pci_get(pci))
 		return -ENODEV;
-	if (nv_rs_pci_is_removed(pci)) {
+	if (nv_rs_pci_io_blocked(pci)) {
 		nv_rs_pci_put(pci);
 		return -ENODEV;
 	}
@@ -434,7 +434,7 @@ int nv_rs_gsp_pci_info(struct nv_rs_pci *pci, struct nv_rs_gsp_pci_info *out)
 
 	if (!pci || !out)
 		return -EINVAL;
-	if (nv_rs_pci_is_removed(pci))
+	if (nv_rs_pci_io_blocked(pci))
 		return -ENODEV;
 	pdev = nv_rs_pci_pdev(pci);
 	if (!pdev)
@@ -540,7 +540,7 @@ int nv_rs_gsp_read_vbios(struct nv_rs_pci *pci, u8 *dst, size_t max_bytes,
 	if (!pci || !dst || max_bytes < 512 || !out_bytes)
 		return -EINVAL;
 	*out_bytes = 0;
-	if (nv_rs_pci_is_removed(pci))
+	if (nv_rs_pci_io_blocked(pci))
 		return -ENODEV;
 
 	err = prom_read_u16(pci, 0, &sig16);
@@ -688,6 +688,7 @@ fallback_rom: {
 	*out_bytes = 0;
 	if (!pdev)
 		return err ? err : -ENOENT;
+	if (nv_rs_pci_io_blocked(pci)) return -ENODEV;
 	rom = pci_map_rom(pdev, &rom_sz);
 	if (!rom || rom_sz < 512) {
 		if (rom)

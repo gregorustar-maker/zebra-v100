@@ -400,8 +400,12 @@ fn halt<S: Services>(
             flcn::wr(io, falcon, flcn::ITFEN, value | 0x100)?;
         }
         flcn::wr(io, falcon, ICD_COMMAND, 2)?;
+        let mut polls = crate::gpu::bar0_poll::HostBudget::new();
         loop {
-            let command = flcn::rd(io, falcon, ICD_COMMAND)?;
+            if !polls.take() {
+                return Err(crate::rmapi::status::TIMEOUT.into());
+            }
+            let command = crate::gpu::bar0_poll::status_word(flcn::rd(io, falcon, ICD_COMMAND)?)?;
             if command & 0x200 != 0 {
                 return Ok(ResetStep::observed(command));
             }
@@ -447,13 +451,17 @@ fn idle_wait<S: Services>(
     }
     let mut timeout = io.timeout_start(0, 0)?;
     let mut status = NvStatus::OK;
+    let mut polls = crate::gpu::bar0_poll::HostBudget::new();
     loop {
-        let idle = flcn::rd(io, falcon, IDLE)?;
+        if !polls.take() {
+            return Err(crate::rmapi::status::TIMEOUT.into());
+        }
+        let idle = crate::gpu::bar0_poll::status_word(flcn::rd(io, falcon, IDLE)?)?;
         if idle & 0xffff == 0 {
             return Ok(ResetStep::observed(idle));
         }
         io.interrupt_service()?;
-        if status == flcn::TIMEOUT {
+        if status != NvStatus::OK {
             io.pmu_slot_508()?;
             return Ok(ResetStep::Failed(status));
         }
@@ -472,26 +480,33 @@ fn scrub_wait<S: Services>(io: &mut S, falcon: &Falcon, gpu: GpuFlags) -> Result
         return Ok(ResetStep::Failed(SCRUB_SKIPPED));
     }
     io.gpu_section(true)?;
-    let mailbox = flcn::rd(io, falcon, flcn::MAILBOX0)?;
-    flcn::wr(io, falcon, flcn::MAILBOX0, mailbox)?;
-    let mut timeout = io.timeout_start(0, 0)?;
-    let mut timed_out = false;
-    let status = loop {
-        let (word, done) = flcn::scrub_readback(io, falcon)?;
-        if done {
-            break ResetStep::observed(word);
-        }
-        if timed_out {
-            break ResetStep::Failed(flcn::TIMEOUT);
-        }
-        let status = io.timeout_check(&mut timeout, flcn::SCRUB_CHECK_LINE)?;
-        timed_out = status == flcn::TIMEOUT;
-        if status != NvStatus::OK && !timed_out {
-            break ResetStep::Failed(status);
-        }
-    };
+    let result = (|| {
+        let mailbox = flcn::rd(io, falcon, flcn::MAILBOX0)?;
+        flcn::wr(io, falcon, flcn::MAILBOX0, mailbox)?;
+        let mut timeout = io.timeout_start(0, 0)?;
+        let mut timed_out = false;
+        let mut polls = crate::gpu::bar0_poll::HostBudget::new();
+        let status = loop {
+            if !polls.take() {
+                return Err(crate::rmapi::status::TIMEOUT.into());
+            }
+            let (word, done) = flcn::scrub_readback(io, falcon)?;
+            if done {
+                break ResetStep::observed(word);
+            }
+            if timed_out {
+                break ResetStep::Failed(flcn::TIMEOUT);
+            }
+            let status = io.timeout_check(&mut timeout, flcn::SCRUB_CHECK_LINE)?;
+            timed_out = status == flcn::TIMEOUT;
+            if status != NvStatus::OK && !timed_out {
+                break ResetStep::Failed(status);
+            }
+        };
+        Ok(status)
+    })();
     io.gpu_section(false)?;
-    Ok(status)
+    result
 }
 
 /// _nv052192rm(gpu, object, release). The launcher discards the status.
@@ -555,8 +570,12 @@ fn reset<S: Services>(
     }
     let mut timeout = io.timeout_start(0, 0)?;
     let mut status = NvStatus::OK;
+    let mut polls = crate::gpu::bar0_poll::HostBudget::new();
     loop {
-        let held = flcn::rd(io, falcon, RESET)?;
+        if !polls.take() {
+            return Err(crate::rmapi::status::TIMEOUT.into());
+        }
+        let held = crate::gpu::bar0_poll::status_word(flcn::rd(io, falcon, RESET)?)?;
         if held & 1 != 0 {
             return Ok(if stall == ResetStep::Confirmed {
                 ResetStep::observed(held)
@@ -564,7 +583,7 @@ fn reset<S: Services>(
                 ResetStep::Unconfirmed
             });
         }
-        if status == flcn::TIMEOUT {
+        if status != NvStatus::OK {
             return Ok(ResetStep::Failed(status));
         }
         if stopped(gpu) {
@@ -920,12 +939,16 @@ fn wait_acr_stop<S: Services>(
     // not end the wait and is returned once the Falcon halts.
     let mut timeout = io.timeout_start(0, 0)?;
     let mut status = NvStatus::OK;
+    let mut polls = crate::gpu::bar0_poll::HostBudget::new();
     let halted = loop {
-        let cpuctl = flcn::rd(io, falcon, flcn::CPUCTL)?;
+        if !polls.take() {
+            return Err(crate::rmapi::status::TIMEOUT.into());
+        }
+        let cpuctl = crate::gpu::bar0_poll::status_word(flcn::rd(io, falcon, flcn::CPUCTL)?)?;
         if cpuctl & flcn::CPUCTL_HALTED != 0 {
             break !is_pri_fault_word(cpuctl);
         }
-        if status == flcn::TIMEOUT {
+        if status != NvStatus::OK {
             io.pmu_slot_508()?;
             break false;
         }

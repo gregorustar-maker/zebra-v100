@@ -1,10 +1,10 @@
 <p align="center"><img src="docs/assets/zebra-v100-mascot.jpg" alt="Zebra V100 Mascot" width="760"></p>
 
-# Zebra V100 1.1.0 — Возвращаем к жизни списанные Tesla V100 с битой памятью / Rescue Retired Tesla V100 GPUs with Bad HBM2
+# Zebra V100 1.1.1 — Возвращаем к жизни списанные Tesla V100 с битой памятью / Rescue Retired Tesla V100 GPUs with Bad HBM2
 
-[Простыми словами](#plain-ru) · [In Plain English](#plain-en) · [Install / Установка](#setup) · [First start / Первый старт](#timings) · [Inspector](#zebra-v100-inspector) · [Results / Замеры](#measured) · [Registry / Реестр](#community) · [Technical Details / Для инженеров](#english)
+[Простыми словами](#plain-ru) · [In Plain English](#plain-en) · [Updating / Как обновиться](#updating) · [Install / Установка](#setup) · [First start / Первый старт](#timings) · [Inspector](#zebra-v100-inspector) · [Results / Замеры](#measured) · [Registry / Реестр](#community) · [Technical Details / Для инженеров](#english)
 
-[How it works / Принцип работы](docs/HOW_IT_WORKS.md) · [Clean install / Чистая установка](docs/CLEAN_INSTALL_GUIDE.md) · [Rescue matrix / Возможности](docs/RESCUE_CAPABILITIES.md)
+[Русская памятка](README.ru.md) · [How it works / Принцип работы](docs/HOW_IT_WORKS.md) · [Clean install / Чистая установка](docs/CLEAN_INSTALL_GUIDE.md) · [Rescue matrix / Возможности](docs/RESCUE_CAPABILITIES.md)
 
 ---
 
@@ -52,6 +52,41 @@ We removed the 64-page ceiling by moving bad-memory isolation directly into an o
 
 ---
 
+<a id="updating"></a>
+
+## Updating / Как обновиться
+
+**1.1.1+** — check without root, then install the latest stable release / проверить без root и установить последний стабильный релиз:
+
+```bash
+zebra-v100 update --check
+sudo zebra-v100 update
+```
+
+**1.0.x / 1.1.0** — no `update` command yet? Run this once to download and verify 1.1.1. **Do not uninstall.** Valid `.zmap` passports stay in place: no repeat 8-minute calibration.
+
+**Если вы установили 1.0.x или 1.1.0**, команды `update` ещё нет. Скопируйте одну строку ниже. Она скачает 1.1.1, проверит SHA-256 и установит поверх старой версии. **Ничего не удаляйте.** Паспорта `.zmap` сохранятся, с действующим паспортом **8-минутная перекалибровка не нужна**.
+
+```bash
+(cd "$(mktemp -d)" && u=https://github.com/gregorustar-maker/zebra-v100/releases/download/v1.1.1 && f=zebra-v100-1.1.1-linux-x86_64.tar.gz && curl -fsSLO "$u/$f" && curl -fsSLO "$u/SHA256SUMS" && sha256sum -c SHA256SUMS && tar xzf "$f" && cd zebra-v100-1.1.1 && sudo ./install.sh --yes)
+```
+
+**Git clone** — from your checkout / из каталога репозитория:
+
+```bash
+git pull && sudo ./install.sh --yes
+```
+
+Zebra builds the module before switching. Idle cards reload immediately. If CUDA is running or idle status is uncertain, the old module stays loaded. Once jobs finish, reboot or run the command below. With no cards present the update is disk-only. Backups: `/var/lib/zebra-v100/rollback-*/`.
+
+Сначала Zebra собирает новый модуль. Если карты свободны, драйвер перезапустится сам. Если карты заняты или занятость нельзя проверить, задачи продолжат работать со старым модулем. Дождитесь окончания работы, затем перезагрузитесь или выполните команду ниже. Если карты сняты, обновятся только файлы на диске. Резервная копия: `/var/lib/zebra-v100/rollback-*/`.
+
+```bash
+sudo zebra-v100 down && sudo zebra-v100 up
+```
+
+`--yes` skips confirmation. `--repo owner/name` selects a **trusted** publisher: both the installer and its checksum come from that repository. / `--yes` пропускает подтверждение. С `--repo owner/name` указывайте только **доверенный** репозиторий: он поставляет и установщик, и контрольную сумму.
+
 <a id="english"></a>
 
 ## Technical Overview (English)
@@ -96,7 +131,7 @@ Start with `zebra-v100 doctor` (read-only, no driver load). **Conditional** feat
 
 ## Zebra V100 Inspector
 
-<p align="center"><img src="docs/assets/zebra-v100-inspector.png" alt="Zebra V100 Inspector v1.1.0" width="820"></p>
+<p align="center"><img src="docs/assets/zebra-v100-inspector.png" alt="Zebra V100 Inspector" width="820"></p>
 
 Live window with a synthetic Board ID for privacy. Images are in the Git repository only. / Реальное окно с синтетическим Board ID вместо серийного номера. Иллюстрации доступны только в Git-репозитории.
 
@@ -118,7 +153,7 @@ The GUI and `info` read the same sysfs/hwmon snapshot. Use a trusted snapshot ro
 
 ## Measured / Измерено
 
-**Zebra V100 1.1.0 · final acceptance / итоговая приёмка** — 4 × Tesla V100-SXM2-32GB, Fedora 43, hybrid, RTX 4090 on the stock driver / на штатном драйвере 580.178.04. GPU-0 … GPU-3 are test labels, not stable device addresses / условные обозначения, не постоянные адреса устройств.
+**Earlier hardware measurements / Ранее полученные результаты на оборудовании** — 4 × Tesla V100-SXM2-32GB, Fedora 43, hybrid, RTX 4090 on the stock driver / на штатном драйвере 580.178.04. GPU-0 … GPU-3 are test labels, not stable device addresses / условные обозначения, не постоянные адреса устройств.
 
 | GPU | Excluded PFNs / Исключено сканом | PBL extra / Ещё по PBL | Live GiB (%) | Max tested CUDA alloc / Проверено CUDA, GiB | Profile / Профиль | FP16 TFLOPS |
 |---|---:|---:|---:|---:|---|---:|
@@ -158,11 +193,11 @@ llama-bench Qwen3-30B-A3B-Instruct-2507-Q5_K_M.gguf -ngl 99 -sm layer -ts 1/1/1/
 Run line by line. **Stop if any step fails**; compare with a trusted digest before extraction. A checksum from the same source detects a bad download, not a compromised source. Review the dry run before `sudo`. / Выполняйте построчно. **При любой ошибке остановитесь.** До распаковки сверьтесь с доверенным хешем. Сумма из того же источника выявляет ошибку скачивания, но не компрометацию источника. До `sudo` изучите план.
 
 ```sh
-curl -fLO https://github.com/gregorustar-maker/zebra-v100/releases/download/v1.1.0/zebra-v100-1.1.0-linux-x86_64.tar.gz
-curl -fLO https://github.com/gregorustar-maker/zebra-v100/releases/download/v1.1.0/SHA256SUMS
+curl -fLO https://github.com/gregorustar-maker/zebra-v100/releases/download/v1.1.1/zebra-v100-1.1.1-linux-x86_64.tar.gz
+curl -fLO https://github.com/gregorustar-maker/zebra-v100/releases/download/v1.1.1/SHA256SUMS
 sha256sum -c SHA256SUMS
-tar xzf zebra-v100-1.1.0-linux-x86_64.tar.gz
-cd zebra-v100-1.1.0
+tar xzf zebra-v100-1.1.1-linux-x86_64.tar.gz
+cd zebra-v100-1.1.1
 ./install.sh --dry-run
 sudo ./install.sh
 ```
@@ -203,7 +238,7 @@ sudo ./packaging/verify-clean-install.sh --cycle
 
 **RU.** `zebra-v100.service` — служба systemd типа oneshot. Установщик ждёт её завершения, а драйвер пишет ход проверки **в журнал ядра**, а не в окно установки. Если счётчики растут, тишина в первом окне нормальна. На четырёх платах по 32 ГиБ отведите **около 35 минут на первый старт службы**. Доли секунды при попадании в кэш относятся **к одной карте**, а не к загрузке ОС.
 
-| Stage / Этап | Typical budget / Ориентир | 1.1.0 lab / Стенд 1.1.0 |
+| Stage / Этап | Typical budget / Ориентир | Earlier lab data / Ранее на стенде |
 |---|---|---|
 | OS packages / Пакеты ОС | ~3 s with most dependencies present / если почти всё установлено | 3.033 s |
 | Isolated Rust 1.100.0 + `x86_64-unknown-none` / Изолированный Rust и цель | ~14 s | 14.010 s |

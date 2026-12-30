@@ -238,6 +238,9 @@ impl Invalidate {
         let status = context
             .read32(if flush { 0x70000 } else { 0x100c80 })
             .map_err(Error::Service)?;
+        if crate::gpu::bar0_poll::is_pri_fault_word(status) {
+            return Err(Error::Service(crate::gpu::stage::GPU_IS_LOST));
+        }
         let done = match self.phase {
             Phase::Space => status & 0xff0000 != 0,
             Phase::Ack => status & 0x8000 != 0,

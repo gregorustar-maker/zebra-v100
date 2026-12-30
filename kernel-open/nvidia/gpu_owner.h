@@ -14,6 +14,11 @@ void nv_rs_gpu_module_put(void);
 void nv_rs_gpu_module_init_commit(void);
 bool nv_rs_gpu_module_init_committed(void);
 bool nv_rs_is_runtime_kthread(void);
+bool nv_rs_gpu_owner_begin_stop(struct nv_rs_gpu_owner *owner, bool shutdown);
+void nv_rs_gpu_owner_finish_remove(struct nv_rs_gpu_owner *owner);
+void nv_rs_pci_finish_remove(struct nv_rs_gpu_owner *owner, int stop_err);
+void nv_rs_gpu_owner_hold_unmap(struct nv_rs_gpu_owner *owner);
+bool nv_rs_gpu_owner_retiring(u32 gpu_id);
 int nv_rs_gpu_owner_queue_init(void);
 /* Stop new owner creation first. Waits retained cleanup owners/timers, then
  * joins workers. Persistent cleanup errors deliberately prevent teardown. */

@@ -524,3 +524,18 @@ fn second_surface_is_mapped_between_the_transfer_indices_and_the_boot() {
         3
     );
 }
+
+#[test]
+fn surprise_down_pmu_busy_and_bind() {
+    let mut io = Model::default();
+    io.reads.insert(IDLESTATE, std::vec![1, u32::MAX]);
+    assert_eq!(idle_wait(&mut io), Err(crate::gpu::stage::GPU_IS_LOST));
+    assert_eq!(io.used_checks.len(), 1);
+    io.reads.insert(BIND_DONE, std::vec![0]);
+    io.reads.insert(BIND_STATE, std::vec![u32::MAX]);
+    assert_eq!(
+        bind_wait(&mut io, false, 1),
+        Err(crate::gpu::stage::GPU_IS_LOST)
+    );
+    assert_eq!(io.used_checks.len(), 1);
+}

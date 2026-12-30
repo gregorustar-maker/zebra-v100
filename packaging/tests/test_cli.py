@@ -47,8 +47,10 @@ class Zebra(unittest.TestCase):
 
     def test_usage(self):
         self.assertIn('calibrate',invoke('--help'))
+        self.assertIn('sudo zebra-v100 update',invoke('--help'))
+        self.assertIn('--check',invoke('update','--help'))
         self.assertIn('dry-run',invoke('status','--dry-run'))
-        self.assertEqual(invoke('--version').strip(),'1.1.0')
+        self.assertEqual(invoke('--version').strip(),'1.1.1')
         invoke('calibrate',ok=False);invoke('run',ok=False)
         for script in ('install.sh','uninstall.sh'):
             sp.run(['bash','-n',str(ROOT/script)],check=True)
