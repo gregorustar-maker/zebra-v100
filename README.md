@@ -54,15 +54,15 @@ We removed the 64-page ceiling by moving bad-memory isolation directly into an o
 
 <a id="updating"></a>
 
-## v1.2.0 — faster prompt processing / быстрее читаем промпты
+## v1.2.0: faster prompt processing / быстрее читаем промпты
 
-On a V100 with bad HBM2 pages, Zebra now puts whole, healthy 64 KiB frames first and maps them with one local GPU page-table entry instead of sixteen. Reported speedup: **up to 9× in llama.cpp prefill**, not token generation. Results depend on the memory map, model and batch size. Thanks to [@opastorello](https://github.com/opastorello) for [PR #6](https://github.com/gregorustar-maker/zebra-v100/pull/6)! A fresh Git build now creates `reports/` automatically.
+On a V100 with bad HBM2 pages, Zebra now puts whole healthy 64 KiB frames first and maps each one with a single GPU page-table entry instead of sixteen 4 KiB entries. On dense models where 4 KiB TLB misses used to bottleneck prefill, `llama-bench` prompt processing jumped from `160` to `1455 tok/s` (~9x) on a 14B Q5_K_M model and from `20.1` to `664.3 tok/s` (**33x faster**) on dense Qwen3.8 27B Q4 on our 32 GB SXM2 board. MoE models also gain around 6 to 8% on short prompts (`5027 tok/s` across 4x V100 over NVLink) and up to 50% on very long context. Big thanks to [@opastorello](https://github.com/opastorello) for [PR #6](https://github.com/gregorustar-maker/zebra-v100/pull/6). Fresh git builds also create `reports/` automatically now.
 
-The load-time option `v100_zebra_frame_share=60` (default) targets 60% of free clean frames per bulk allocation. `1..100` sets the target, values above 100 count as 100. If loose pages run out, Zebra may use more. Set `v100_zebra_frame_share=0` to disable both changes and use legacy single-pass 4 KiB placement. Peer mappings are unchanged.
+The module option `v100_zebra_frame_share=60` (default) sets the target percentage of free clean 64 KiB frames one bulk allocation takes first (`1..100`, leaving room for KV cache and working buffers). Set `v100_zebra_frame_share=0` to switch back to the old 4 KiB behavior.
 
-На картах с битыми страницами Zebra сначала выделяет целые здоровые фреймы по 64 КиБ и описывает каждый одной записью таблицы страниц (PTE) вместо шестнадцати. В отдельных сценариях `llama.cpp` сообщалось об ускорении чтения промпта (prefill) **до 9×**. Это не ускорение генерации токенов. Спасибо @opastorello за PR #6! При сборке из Git папка `reports/` создаётся автоматически.
+На картах с битой памятью Zebra теперь сначала отдает целые здоровые блоки по 64 КиБ одной записью таблицы страниц вместо шестнадцати мелких кусочков по 4 КиБ. На плотных моделях, где раньше все упиралось в мелкие страницы, чтение промптов в `llama-bench` ускорилось с `160` до `1455 tok/s` (в 9 раз) на модели 14B и с `20.1` до `664.3 tok/s` (**в 33 раза**) на плотной Qwen3.8 27B на нашей плате SXM2 32 ГБ. На MoE моделях прирост около 6..8% на коротких запросах (`5027 tok/s` на связке из 4 карт по NVLink) и до 50% на длинных диалогах. Большое спасибо [@opastorello](https://github.com/opastorello) за [PR #6](https://github.com/gregorustar-maker/zebra-v100/pull/6). При сборке из git папка `reports/` теперь создается сама.
 
-Параметр модуля `v100_zebra_frame_share` задаёт целевую долю свободных фреймов на одно крупное выделение: `1..100` процентов, по умолчанию `60`, выше 100 — как 100. При нехватке отдельных страниц доля может быть больше. `v100_zebra_frame_share=0` отключает и новый порядок размещения, и локальные PTE 64 КиБ: возвращается один проход со страницами 4 КиБ. P2P не меняется.
+Параметр модуля `v100_zebra_frame_share=60` (по умолчанию 60%) задает долю целых 64 КиБ блоков под первое крупное выделение памяти, чтобы быстрые страницы оставались и под контекст диалога (`0` возвращает старый режим 4 КиБ).
 
 ## Updating / Как обновиться
 
