@@ -2194,7 +2194,9 @@ fn zebra_whole_frames(low: u64, high: u64, ceiling: u64) -> Option<(u64, u64)> {
 /// alone cost TLB reach on every bulk read.
 ///
 /// The first pass takes frames below `ceiling` only, and no more than `share` percent of the
-/// free ones, so frames remain for the frame-policy and bulk allocations that follow.
+/// free ones, so frames remain for the frame-policy and bulk allocations that follow. A request
+/// the free 4 KiB pages cannot complete takes the frames it needs for the rest in the first pass
+/// too, past the share and, when the frames below `ceiling` run out, past `ceiling`.
 ///
 /// `take` is the scatter builder of [`video_request`]: it takes the whole range it is given
 /// (less if the request ends inside it) and returns `Some` when the request is complete or the
@@ -2216,17 +2218,35 @@ fn zebra_frames_first(
     let walks = [(split, last), (first, split.wrapping_sub(1))];
     let walks = &walks[..if split > first { 2 } else { 1 }];
     let mut budget = bytes / FRAME * FRAME;
+    let mut ceiling = ceiling;
     if share < 100 {
-        let mut free = 0u64;
+        let (mut free, mut loose) = (0u64, 0u64);
         for &(lo, hi) in walks {
             video_gaps(lo, hi, sorted, false, zebra, |low, high| {
                 if let Some((start, end)) = zebra_whole_frames(low, high, ceiling) {
                     free += end - start;
                 }
+                if let Some((start, span)) = aligned_free_span(low, high, PAGE_4K) {
+                    let end = start + span;
+                    let (frames_lo, frames_hi) =
+                        zebra_whole_frames(low, high, u64::MAX).unwrap_or((end, end));
+                    loose += (frames_lo - start) + (end - frames_hi);
+                }
                 None::<()>
             });
         }
-        budget = budget.min(free / 100 * u64::from(share) / FRAME * FRAME);
+        // What the 4 KiB pages cannot hold comes from frames whatever the share. Taken in the
+        // first pass it stays at 64 KiB multiples of the logical offset; left to the third pass
+        // it follows the 4 KiB pages, and any count of those that is not a whole frame moves
+        // every frame after them off the 64 KiB grid.
+        let forced = bytes.saturating_sub(loose).next_multiple_of(FRAME);
+        let shared = free / 100 * u64::from(share) / FRAME * FRAME;
+        budget = budget.min(shared.max(forced));
+        if budget > free {
+            // The frames below the reserve do not cover it: the first pass goes on into the
+            // reserve, which the third pass would have taken anyway.
+            ceiling = u64::MAX;
+        }
     }
     // Without a budget the first pass took nothing, from the first address on.
     let mut cut: Option<(usize, u64)> = (budget == 0).then_some((0, 0));
@@ -11639,11 +11659,22 @@ mod tests {
         assert_eq!(runs.iter().filter(|r| whole(r)).map(|r| r.1).sum::<u64>(), budget);
         assert!(runs.iter().all(|r| whole(r) || (r.0 >> 20) & 1 == 1));
 
-        // A request for all the good memory gets every page exactly once: the share, the
-        // 4 KiB pages, then the frames left below and above the reserve.
-        let good = (last + 1) / 2 + (last + 1) / 2 / 4 * 3;
+        // A request the 4 KiB pages cannot complete takes the rest from frames in the first
+        // pass, past the share: no frame comes after a 4 KiB page, so every frame stays at a
+        // 64 KiB multiple of the logical offset.
+        let loose = (last + 1) / 2 / 4 * 3;
+        let forced = budget + 64 * mib;
+        let runs = place(loose + forced, 60);
+        assert_eq!(head(&runs), forced);
+        assert!(runs.iter().skip_while(|r| whole(r)).all(|r| !whole(r)));
+        assert!(runs.iter().all(|r| r.0 + r.1 <= ceiling || !whole(r)));
+
+        // A request for all the good memory gets every page exactly once: every frame, below
+        // and above the reserve, then the 4 KiB pages.
+        let good = (last + 1) / 2 + loose;
         let mut runs = place(good, 60);
-        assert_eq!(head(&runs), budget);
+        assert_eq!(head(&runs), (last + 1) / 2);
+        assert!(runs.iter().skip_while(|r| whole(r)).all(|r| !whole(r)));
         runs.sort_unstable();
         assert!(runs.windows(2).all(|w| w[0].0 + w[0].1 <= w[1].0));
         assert_eq!(runs.iter().map(|r| r.1).sum::<u64>(), good);
