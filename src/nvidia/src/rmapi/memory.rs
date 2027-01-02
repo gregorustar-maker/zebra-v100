@@ -2167,6 +2167,92 @@ fn video_gaps<R>(
     }
 }
 
+/// Address span at the top of the heap whose whole clean frames Zebra bulk placement leaves
+/// alone, so that frame-policy allocations (USERD, channel and context buffers) made after a
+/// large bulk allocation still find whole frames.
+const ZEBRA_FRAME_RESERVE_SPAN: u64 = 2 << 30;
+
+/// The whole 64 KiB frames of the good run `[low, high]` below `ceiling`, as `(start, end)`.
+fn zebra_whole_frames(low: u64, high: u64, ceiling: u64) -> Option<(u64, u64)> {
+    let (start, span) = aligned_free_span(low, high, FRAME)?;
+    let end = (start + span).min(ceiling);
+    (end > start).then_some((start, end))
+}
+
+/// Zebra bulk placement in two passes over the same gaps: whole clean 64 KiB frames first, in
+/// address order, then the 4 KiB remainders. The frames sit at 64 KiB multiples of the logical
+/// offset, so the external mapping can give them 64 KiB PTEs; a masked board has no clean 2 MiB
+/// run, and 4 KiB PTEs alone cost TLB reach on every bulk read.
+///
+/// `take` is the scatter builder of [`video_request`]: it takes the whole range it is given
+/// (less if the request ends inside it) and returns `Some` when the request is complete or the
+/// chain could not grow. The first pass is not in `sorted` yet, so the second pass recomputes
+/// what it took from `cut`, the point where the first pass stopped.
+#[allow(clippy::too_many_arguments)]
+fn zebra_frames_first(
+    first: u64,
+    split: u64,
+    last: u64,
+    bytes: u64,
+    ceiling: u64,
+    sorted: &[Extent],
+    zebra: Option<Zebra>,
+    take: &mut impl FnMut(u64, u64) -> Option<()>,
+) {
+    // The same two walks, in the same order, as the single-pass placement.
+    let walks = [(split, last), (first, split.wrapping_sub(1))];
+    let walks = &walks[..if split > first { 2 } else { 1 }];
+    let mut budget = bytes / FRAME * FRAME;
+    let mut cut: Option<(usize, u64)> = None;
+    let mut finished = false;
+    for (walk, &(lo, hi)) in walks.iter().enumerate() {
+        video_gaps(lo, hi, sorted, false, zebra, |low, high| {
+            let (start, end) = zebra_whole_frames(low, high, ceiling)?;
+            let len = (end - start).min(budget);
+            budget -= len;
+            if take(start, start + len - 1).is_some() {
+                finished = true;
+                return Some(());
+            }
+            if budget == 0 {
+                cut = Some((walk, start + len));
+                return Some(());
+            }
+            None
+        });
+        if finished || cut.is_some() {
+            break;
+        }
+    }
+    if finished {
+        return;
+    }
+    for (walk, &(lo, hi)) in walks.iter().enumerate() {
+        let done = video_gaps(lo, hi, sorted, false, zebra, |low, high| {
+            let (start, span) = aligned_free_span(low, high, PAGE_4K)?;
+            let end = start + span;
+            let taken = zebra_whole_frames(low, high, ceiling).and_then(|(s, e)| {
+                let e = match cut {
+                    Some((cut_walk, addr)) if cut_walk == walk => e.min(addr),
+                    Some((cut_walk, _)) if cut_walk < walk => s,
+                    _ => e,
+                };
+                (e > s).then_some((s, e))
+            });
+            let (taken_lo, taken_hi) = taken.unwrap_or((end, end));
+            for (a, b) in [(start, taken_lo), (taken_hi, end)] {
+                if b > a && take(a, b - 1).is_some() {
+                    return Some(());
+                }
+            }
+            None
+        });
+        if done.is_some() {
+            return;
+        }
+    }
+}
+
 fn video_request<A: RmAlloc>(
     params: &mut Params,
     region: &VideoRegion,
@@ -2434,9 +2520,24 @@ fn video_request<A: RmAlloc>(
             } else {
                 first
             };
-            let done = video_gaps(split, last, sorted, reverse, zebra, &mut take_free);
-            if done.is_none() && split > first {
-                video_gaps(first, split - 1, sorted, reverse, zebra, &mut take_free);
+            if bulk && !reverse {
+                let ceiling =
+                    (region.last + 1).saturating_sub(ZEBRA_FRAME_RESERVE_SPAN) / FRAME * FRAME;
+                zebra_frames_first(
+                    first,
+                    split,
+                    last,
+                    bytes,
+                    ceiling,
+                    sorted,
+                    zebra,
+                    &mut take_free,
+                );
+            } else {
+                let done = video_gaps(split, last, sorted, reverse, zebra, &mut take_free);
+                if done.is_none() && split > first {
+                    video_gaps(first, split - 1, sorted, reverse, zebra, &mut take_free);
+                }
             }
             if let Some(err) = alloc_err {
                 free_scatter_chain(scatters_ref, head_id);

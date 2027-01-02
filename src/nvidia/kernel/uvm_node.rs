@@ -4769,6 +4769,62 @@ fn map_vram_4k_run(
     }
 }
 
+/// Writes up to `count` 64 KiB VRAM (local or peer) PTEs for the frames at `va` into the big
+/// table of its 2 MiB PDE0 window, the way [`map_external_sysmem_window_sub2m`] does for system
+/// memory. Returns how many landed, all of them leading; the caller maps the rest with 4 KiB
+/// PTEs. It stops at a frame whose 4 KiB PTEs are in use, and when no big table can be had.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn map_vram_64k_run(
+    tree: &mut SysmemPageTree,
+    va: u64,
+    phys: u64,
+    count: usize,
+    is_peer_vram: bool,
+    pid: u8,
+    prot: Protection,
+    cached: bool,
+    kind: u64,
+) -> usize {
+    if count == 0 || !tree.active {
+        return 0;
+    }
+    let Some((p0, i0)) = tree.pde0_alloc(va) else {
+        return 0;
+    };
+    // A valid 2 MiB PTE in the entry is split first and an earlier split's invalidate completed,
+    // as for system memory (the map ioctl holds `nv_rs_rmapi_lock`).
+    if tree.split_2m(p0, i0, SplitTlb::Locked).is_none()
+        || !tree.settle_pending_split(p0, i0, SplitTlb::Locked)
+    {
+        return 0;
+    }
+    let small_pt = tree.find_child(p0, i0);
+    let first_ip = ((va & (PAGE_2M - 1)) / PAGE_4K) as u32;
+    let mut written = 0usize;
+    while written < count {
+        let ip = first_ip + (written as u32) * 16;
+        if ip >= 512 || !small_pt.is_none_or(|sp| tree.small_chunk_empty(sp, ip)) {
+            break;
+        }
+        let p = phys + (written as u64) * PAGE_64K;
+        let raw = if is_peer_vram {
+            mmu_v2::make_pte_peer_4k_kind(p, pid, prot, cached, kind)
+        } else {
+            mmu_v2::make_pte_4k_kind(p, true, prot, cached, kind)
+        };
+        let pte = tree.convert_leaf_pte(raw);
+        if tree
+            .alloc_big_child_with_pte(p0, i0, ip >> 4, pte, false)
+            .is_none()
+        {
+            break;
+        }
+        written += 1;
+    }
+    written
+}
+
 /// Maps one contiguous local or peer VRAM segment `[va_base, va_base + seg_len)` backed by
 /// `[seg_phys, seg_phys + seg_len)` into `tree`, batching consecutive empty-subtable 2 MiB
 /// PDE0 slots via [`SysmemPageTree::map_pde0_2m_run`] and falling back to [`map_vram_4k_run`]
@@ -4776,8 +4832,8 @@ fn map_vram_4k_run(
 ///
 /// Returns `Ok(())` on success or `Err(mapped_bytes)` on OOM/write failure: the leading bytes the
 /// caller must roll back, including what a failed batch may have left in place.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-#[inline(never)]
 fn map_external_vram_segment(
     tree: &mut SysmemPageTree,
     va_base: u64,
@@ -4788,6 +4844,37 @@ fn map_external_vram_segment(
     prot: Protection,
     cached: bool,
     kind: u64,
+) -> Result<(), u64> {
+    map_external_vram_segment_frames(
+        tree,
+        va_base,
+        seg_phys,
+        seg_len,
+        is_peer_vram,
+        pid,
+        prot,
+        cached,
+        kind,
+        false,
+    )
+}
+
+/// [`map_external_vram_segment`] that, with `frames_64k`, also maps whole 64 KiB frames outside a
+/// 2 MiB run with 64 KiB PTEs ([`map_vram_64k_run`]). Zebra asks for it: a masked board has no
+/// clean 2 MiB run, and its bulk allocations start on whole clean frames.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn map_external_vram_segment_frames(
+    tree: &mut SysmemPageTree,
+    va_base: u64,
+    seg_phys: u64,
+    seg_len: u64,
+    is_peer_vram: bool,
+    pid: u8,
+    prot: Protection,
+    cached: bool,
+    kind: u64,
+    frames_64k: bool,
 ) -> Result<(), u64> {
     let mut seg_off = 0u64;
     while seg_off < seg_len {
@@ -4812,6 +4899,29 @@ fn map_external_vram_segment(
                 }
                 Ok(_) => {}
                 Err(mapped) => return Err(seg_off.saturating_add(mapped * PAGE_2M)),
+            }
+        }
+        if frames_64k
+            && (va & (PAGE_64K - 1)) == 0
+            && (phys & (PAGE_64K - 1)) == 0
+            && (seg_len - seg_off) >= PAGE_64K
+        {
+            let in_window = (PAGE_2M - (va & (PAGE_2M - 1))) / PAGE_64K;
+            let frames = ((seg_len - seg_off) / PAGE_64K).min(in_window) as usize;
+            let written = map_vram_64k_run(
+                tree,
+                va,
+                phys,
+                frames,
+                is_peer_vram,
+                pid,
+                prot,
+                cached,
+                kind,
+            );
+            if written > 0 {
+                seg_off += (written as u64) * PAGE_64K;
+                continue;
             }
         }
         let remain_pages = (seg_len - seg_off) / PAGE_4K;
@@ -5650,6 +5760,12 @@ impl Backend for KernelUvmBackend {
             if let Err(st) = preflight {
                 return Ok(st);
             }
+            // Zebra bulk allocations start on whole clean 64 KiB frames (`zebra_frames_first`).
+            #[cfg(not(nv_rs_edu_guest))]
+            let frames_64k =
+                !is_peer_vram && unsafe { rmapi_node::zebra_active_locked(tree.gpu_id) };
+            #[cfg(nv_rs_edu_guest)]
+            let frames_64k = false;
             let mut mapped_bytes = 0u64;
             // SAFETY: the map ioctl holds `nv_rs_rmapi_node_lock`, so the RM API node and its memory table stay in
             // place for the whole walk; the closure writes only `tree`, `mapped_bytes` and their page tables.
@@ -5687,7 +5803,7 @@ impl Backend for KernelUvmBackend {
                         } else {
                             0
                         };
-                        match map_external_vram_segment(
+                        match map_external_vram_segment_frames(
                             tree,
                             base + cur,
                             seg_phys,
@@ -5697,6 +5813,7 @@ impl Backend for KernelUvmBackend {
                             prot,
                             cached,
                             kind,
+                            frames_64k,
                         ) {
                             Ok(()) => {
                                 mapped_bytes = mapped_bytes.saturating_add(seg_len);
