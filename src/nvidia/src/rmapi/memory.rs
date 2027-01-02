@@ -2172,7 +2172,8 @@ fn video_gaps<R>(
 /// large bulk allocation still find whole frames.
 const ZEBRA_FRAME_RESERVE_SPAN: u64 = 2 << 30;
 
-/// Percent of the free whole clean frames one Zebra bulk allocation may take (1..=100).
+/// Target percent of free whole clean frames per Zebra bulk allocation (0 disables placement
+/// and promotion, 1..=100 enables them). Read-only module policy shared by all GPUs.
 /// Below 100 a large allocation leaves frames, and so 64 KiB mappings, for the bulk
 /// allocations that follow it: a model's weights come first and would otherwise take every
 /// frame, leaving its working buffers on 4 KiB PTEs, and batched work is bound by those
@@ -2180,11 +2181,39 @@ const ZEBRA_FRAME_RESERVE_SPAN: u64 = 2 << 30;
 pub static ZEBRA_FRAME_SHARE: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(60);
 
+pub fn zebra_frame_share() -> u32 {
+    ZEBRA_FRAME_SHARE
+        .load(core::sync::atomic::Ordering::Relaxed)
+        .min(100)
+}
+
 /// The whole 64 KiB frames of the good run `[low, high]` below `ceiling`, as `(start, end)`.
 fn zebra_whole_frames(low: u64, high: u64, ceiling: u64) -> Option<(u64, u64)> {
     let (start, span) = aligned_free_span(low, high, FRAME)?;
-    let end = (start + span).min(ceiling);
+    let end = start.checked_add(span)?.min(ceiling);
     (end > start).then_some((start, end))
+}
+
+/// Dispatch both the legacy and the frames-first walk without changing the BAR1 order.
+#[allow(clippy::too_many_arguments)]
+fn video_scatter_gaps(
+    first: u64,
+    split: u64,
+    last: u64,
+    bytes: u64,
+    ceiling: u64,
+    share: u32,
+    reverse: bool,
+    sorted: &[Extent],
+    zebra: Option<Zebra>,
+    take: &mut impl FnMut(u64, u64) -> Option<()>,
+) {
+    // The frame walk uses exclusive ends. Keep the legacy inclusive walk for an unbounded heap.
+    if share != 0 && !reverse && last != u64::MAX {
+        zebra_frames_first(first, split, last, bytes, ceiling, share, sorted, zebra, take);
+    } else if video_gaps(split, last, sorted, reverse, zebra, &mut *take).is_none() && split > first {
+        video_gaps(first, split - 1, sorted, reverse, zebra, take);
+    }
 }
 
 /// Zebra bulk placement in three passes over the same gaps: whole clean 64 KiB frames first, in
@@ -2215,11 +2244,12 @@ fn zebra_frames_first(
     take: &mut impl FnMut(u64, u64) -> Option<()>,
 ) {
     // The same two walks, in the same order, as the single-pass placement.
-    let walks = [(split, last), (first, split.wrapping_sub(1))];
+    let walks = [(split, last), (first, split.saturating_sub(1))];
     let walks = &walks[..if split > first { 2 } else { 1 }];
     let mut budget = bytes / FRAME * FRAME;
-    let mut ceiling = ceiling;
-    if share < 100 {
+    let mut ceiling = ceiling / FRAME * FRAME;
+    // Even at 100%, the reserve can hide frames needed before a non-aligned loose tail.
+    {
         let (mut free, mut loose) = (0u64, 0u64);
         for &(lo, hi) in walks {
             video_gaps(lo, hi, sorted, false, zebra, |low, high| {
@@ -2239,8 +2269,10 @@ fn zebra_frames_first(
         // first pass it stays at 64 KiB multiples of the logical offset; left to the third pass
         // it follows the 4 KiB pages, and any count of those that is not a whole frame moves
         // every frame after them off the 64 KiB grid.
-        let forced = bytes.saturating_sub(loose).next_multiple_of(FRAME);
-        let shared = free / 100 * u64::from(share) / FRAME * FRAME;
+        // Count frames before multiplying: even u64::MAX / FRAME * 100 fits. Round
+        // the percentage only once (e.g. 60% of five frames is three, not two).
+        let forced = bytes.saturating_sub(loose).div_ceil(FRAME).min(budget / FRAME) * FRAME;
+        let shared = (free / FRAME * u64::from(share.min(100)) / 100) * FRAME;
         budget = budget.min(shared.max(forced));
         if budget > free {
             // The frames below the reserve do not cover it: the first pass goes on into the
@@ -2574,29 +2606,12 @@ fn video_request<A: RmAlloc>(
             } else {
                 first
             };
-            let ceiling =
-                (region.last + 1).saturating_sub(ZEBRA_FRAME_RESERVE_SPAN) / FRAME * FRAME;
+            let ceiling = region.last.saturating_sub(ZEBRA_FRAME_RESERVE_SPAN - 1) / FRAME * FRAME;
             // A heap no larger than the reserve keeps the single-pass placement.
-            if bulk && !reverse && ceiling > region.base {
-                zebra_frames_first(
-                    first,
-                    split,
-                    last,
-                    bytes,
-                    ceiling,
-                    ZEBRA_FRAME_SHARE
-                        .load(core::sync::atomic::Ordering::Relaxed)
-                        .clamp(1, 100),
-                    sorted,
-                    zebra,
-                    &mut take_free,
-                );
-            } else {
-                let done = video_gaps(split, last, sorted, reverse, zebra, &mut take_free);
-                if done.is_none() && split > first {
-                    video_gaps(first, split - 1, sorted, reverse, zebra, &mut take_free);
-                }
-            }
+            let share = if bulk && ceiling > region.base { zebra_frame_share() } else { 0 };
+            video_scatter_gaps(
+                first, split, last, bytes, ceiling, share, reverse, sorted, zebra, &mut take_free,
+            );
             if let Some(err) = alloc_err {
                 free_scatter_chain(scatters_ref, head_id);
                 return Err(err);
@@ -11557,6 +11572,83 @@ mod tests {
     }
 
     #[test]
+    fn zebra_share_legacy_rounding_clamp_and_reserve() {
+        let f = FRAME;
+        let p = PAGE_4K;
+        assert_eq!(zebra_frame_share(), 60);
+        assert_eq!(ZEBRA_FRAME_RESERVE_SPAN, 2 * 1024 * 1024 * 1024);
+        // Five frames below the reserve, two above, plus 15 loose pages on each side.
+        let place = |share, bytes| {
+            let mut left = bytes;
+            let mut runs = std::vec::Vec::new();
+            video_scatter_gaps(
+                p,
+                p,
+                9 * f - p - 1,
+                bytes,
+                6 * f,
+                share,
+                false,
+                &[],
+                None,
+                &mut |a, b| {
+                    let size = (b - a + 1).min(left);
+                    runs.push((a, size));
+                    left -= size;
+                    (left == 0).then_some(())
+                },
+            );
+            runs
+        };
+        assert_eq!(place(0, 4 * f), [(p, 4 * f)]);
+        assert_eq!(place(60, 4 * f)[0], (f, 3 * f));
+        assert_eq!(place(u32::MAX, 6 * f), place(100, 6 * f));
+        for share in [1, 60, 100, u32::MAX] {
+            assert_eq!(place(share, 8 * f)[0], (f, 7 * f));
+            assert_eq!(place(share, u64::MAX)[0], (f, 7 * f));
+        }
+    }
+
+    #[test]
+    fn zebra_split_walk_exact_page_partition() {
+        // Exhaust the walks (including the third pass), even when a normal request would stop.
+        let p = PAGE_4K;
+        let used = [Extent {
+            base: 34 * p,
+            last: 37 * p - 1,
+        }];
+        for split in [p, 16 * p, 29 * p, 64 * p, 95 * p] {
+            for share in [0, 1, 60, 100, 101] {
+                for bytes in [p, FRAME, 3 * FRAME, 92 * p, u64::MAX] {
+                    let mut seen = [false; 96];
+                    video_scatter_gaps(
+                        p,
+                        split,
+                        96 * p - 1,
+                        bytes,
+                        4 * FRAME,
+                        share,
+                        false,
+                        &used,
+                        None,
+                        &mut |a, b| {
+                            assert_eq!((a % p, (b + 1) % p), (0, 0));
+                            assert!(a <= b);
+                            for page in a / p..=b / p {
+                                assert!(!core::mem::replace(&mut seen[page as usize], true));
+                            }
+                            None
+                        },
+                    );
+                    for (i, &got) in seen.iter().enumerate() {
+                        assert_eq!(got, i != 0 && !(34..37).contains(&i));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn zebra_bulk_takes_whole_frames_first() {
         use crate::mmu::placement::zebra::BadPfns;
         use std::boxed::Box;
@@ -11653,7 +11745,7 @@ mod tests {
 
         // Limited: the share of the free frames first, then 4 KiB pages only; the frames the
         // first pass left are not touched while 4 KiB pages remain.
-        let budget = frames_below / 100 * 60 / FRAME * FRAME;
+        let budget = (frames_below / FRAME * 60 / 100) * FRAME;
         let runs = place(frames_below + mib, 60);
         assert_eq!(head(&runs), budget);
         assert_eq!(runs.iter().filter(|r| whole(r)).map(|r| r.1).sum::<u64>(), budget);

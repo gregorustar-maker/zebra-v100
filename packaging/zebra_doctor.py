@@ -161,7 +161,7 @@ def generation(speed):
         return {2.5: 1, 5: 2, 8: 3, 16: 4, 32: 5, 64: 6, 128: 7}.get(float(match[1]))
 
 
-VERSION = '1.1.1'
+VERSION = '1.2.0'
 
 
 def link_loss(fs, dev):

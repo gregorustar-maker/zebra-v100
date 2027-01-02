@@ -4769,7 +4769,7 @@ fn map_vram_4k_run(
     }
 }
 
-/// Writes up to `count` 64 KiB VRAM (local or peer) PTEs for the frames at `va` into the big
+/// Writes up to `count` local 64 KiB VRAM PTEs for the frames at `va` into the big
 /// table of its 2 MiB PDE0 window, the way [`map_external_sysmem_window_sub2m`] does for system
 /// memory. Returns how many landed, all of them leading; the caller maps the rest with 4 KiB
 /// PTEs. It stops at a frame whose 4 KiB PTEs are in use, and when no big table can be had.
@@ -4780,13 +4780,11 @@ fn map_vram_64k_run(
     va: u64,
     phys: u64,
     count: usize,
-    is_peer_vram: bool,
-    pid: u8,
     prot: Protection,
     cached: bool,
     kind: u64,
 ) -> usize {
-    if count == 0 || !tree.active {
+    if count == 0 || !tree.active || tree.is_quarantined() {
         return 0;
     }
     let Some((p0, i0)) = tree.pde0_alloc(va) else {
@@ -4808,11 +4806,7 @@ fn map_vram_64k_run(
             break;
         }
         let p = phys + (written as u64) * PAGE_64K;
-        let raw = if is_peer_vram {
-            mmu_v2::make_pte_peer_4k_kind(p, pid, prot, cached, kind)
-        } else {
-            mmu_v2::make_pte_4k_kind(p, true, prot, cached, kind)
-        };
+        let raw = mmu_v2::make_pte_4k_kind(p, true, prot, cached, kind);
         let pte = tree.convert_leaf_pte(raw);
         if tree
             .alloc_big_child_with_pte(p0, i0, ip >> 4, pte, false)
@@ -4859,7 +4853,7 @@ fn map_external_vram_segment(
     )
 }
 
-/// [`map_external_vram_segment`] that, with `frames_64k`, also maps whole 64 KiB frames outside a
+/// With `frames_64k`, also map whole local 64 KiB frames outside a
 /// 2 MiB run with 64 KiB PTEs ([`map_vram_64k_run`]). Zebra asks for it: a masked board has no
 /// clean 2 MiB run, and its bulk allocations start on whole clean frames.
 #[allow(clippy::too_many_arguments)]
@@ -4876,6 +4870,16 @@ fn map_external_vram_segment_frames(
     kind: u64,
     frames_64k: bool,
 ) -> Result<(), u64> {
+    // Reject a short final page (otherwise the 4 KiB loop cannot make progress).
+    if tree.is_quarantined()
+        || (va_base | seg_phys | seg_len) & (PAGE_4K - 1) != 0
+        || va_base.checked_add(seg_len).is_none()
+        || seg_phys.checked_add(seg_len).is_none()
+    {
+        return Err(0);
+    }
+    // Keep peer ID and aperture handling on the existing P2P path, even if requested directly.
+    let frames_64k = frames_64k && !is_peer_vram;
     let mut seg_off = 0u64;
     while seg_off < seg_len {
         let va = va_base + seg_off;
@@ -4908,17 +4912,7 @@ fn map_external_vram_segment_frames(
         {
             let in_window = (PAGE_2M - (va & (PAGE_2M - 1))) / PAGE_64K;
             let frames = ((seg_len - seg_off) / PAGE_64K).min(in_window) as usize;
-            let written = map_vram_64k_run(
-                tree,
-                va,
-                phys,
-                frames,
-                is_peer_vram,
-                pid,
-                prot,
-                cached,
-                kind,
-            );
+            let written = map_vram_64k_run(tree, va, phys, frames, prot, cached, kind);
             if written > 0 {
                 seg_off += (written as u64) * PAGE_64K;
                 continue;
@@ -4926,7 +4920,11 @@ fn map_external_vram_segment_frames(
         }
         let remain_pages = (seg_len - seg_off) / PAGE_4K;
         let page_in_pt = (va & (PAGE_2M - 1)) / PAGE_4K;
-        let n = (512 - page_in_pt).min(remain_pages) as usize;
+        // A 4 KiB head can precede an aligned frame in the same PDE0 window.
+        let mut n = (512 - page_in_pt).min(remain_pages) as usize;
+        if frames_64k && (va ^ phys) & (PAGE_64K - 1) == 0 && page_in_pt % 16 != 0 {
+            n = n.min(16 - page_in_pt as usize % 16);
+        }
         match map_vram_4k_run(
             tree,
             va,
@@ -5762,8 +5760,10 @@ impl Backend for KernelUvmBackend {
             }
             // Zebra bulk allocations start on whole clean 64 KiB frames (`zebra_frames_first`).
             #[cfg(not(nv_rs_edu_guest))]
-            let frames_64k =
-                !is_peer_vram && unsafe { rmapi_node::zebra_active_locked(tree.gpu_id) };
+            let frames_64k = !is_peer_vram
+                && nv_rs_core::rmapi::memory::zebra_frame_share() != 0
+                // SAFETY: the map ioctl holds the RM node lock for the entire table walk.
+                && unsafe { rmapi_node::zebra_active_locked(tree.gpu_id) };
             #[cfg(nv_rs_edu_guest)]
             let frames_64k = false;
             let mut mapped_bytes = 0u64;
@@ -14883,6 +14883,142 @@ mod tests {
 
         tree.destroy(&mut pools);
         pools.pools.clear_and_free();
+    }
+
+    #[test]
+    fn zebra_vram_mixed_frames_peer_and_legacy() {
+        let _tlb = TlbInvalidateGuard::completes();
+        let va = 0x3_0000_0000;
+        let phys = 0x4_0000_0000;
+        let prot = Protection::ReadWriteAtomic;
+        let kind = mmu_v2::PTE_KIND_PITCH;
+        for (peer, enabled) in [(false, true), (true, true), (false, false)] {
+            let _vid = fake_vid_mem::install(31, 1, 32);
+            let mut tree = tree_with_root(31);
+            let mut pools = SemaphorePoolTable::new();
+            let map = |tree: &mut SysmemPageTree, off, len| {
+                locked(|| {
+                    map_external_vram_segment_frames(
+                        tree,
+                        va + off,
+                        phys + off,
+                        len,
+                        peer,
+                        2,
+                        prot,
+                        true,
+                        kind,
+                        enabled,
+                    )
+                })
+            };
+            assert_eq!(map(&mut tree, 0, PAGE_4K + 1), Err(0));
+            assert_eq!(map(&mut tree, 0, u64::MAX - PAGE_4K + 1), Err(0));
+            tree.tlb_rollback_pending = true;
+            assert_eq!(map(&mut tree, 0, PAGE_64K), Err(0));
+            tree.tlb_rollback_pending = false;
+            assert!(tree.pde0_of(va).is_none());
+            map(&mut tree, 15 * PAGE_4K, 18 * PAGE_4K).unwrap();
+            let (dir, slot) = tree.pde0_of(va).unwrap();
+            let sp = tree.find_child(dir, slot).unwrap();
+            let bp = tree.find_big_child(dir, slot);
+            assert_eq!(bp.is_some(), enabled && !peer);
+            for i in 15..33u16 {
+                let p = phys + u64::from(i) * PAGE_4K;
+                let small = table_word(&tree, sp, i);
+                if let Some(big) = bp
+                    && i / 16 == 1
+                {
+                    assert_eq!(small, 0);
+                    assert_eq!(
+                        table_word(&tree, big, 1),
+                        mmu_v2::make_pte_4k_kind(phys + PAGE_64K, true, prot, true, kind)
+                    );
+                } else if peer {
+                    assert_eq!(small, mmu_v2::make_pte_peer_4k_kind(p, 2, prot, true, kind));
+                } else {
+                    assert_eq!(small, mmu_v2::make_pte_4k_kind(p, true, prot, true, kind));
+                }
+            }
+            if let Some(big) = bp {
+                // Page 32 is live: no big entry may shadow this chunk.
+                map(&mut tree, 2 * PAGE_64K, PAGE_64K).unwrap();
+                assert_eq!(table_word(&tree, big, 2), 0);
+                assert_ne!(table_word(&tree, sp, 47), 0);
+            }
+            locked(|| tree.destroy(&mut pools));
+        }
+    }
+
+    #[test]
+    fn zebra_vram_failed_tail_rolls_back_big_and_partial_small_prefix() {
+        let _tlb = TlbInvalidateGuard::completes();
+        let va = 0x3_0000_0000;
+        let phys = 0x4_0000_0000;
+        let prot = Protection::ReadWriteAtomic;
+        let kind = mmu_v2::PTE_KIND_PITCH;
+        for landed in [0usize, 2, 4] {
+            let _vid = fake_vid_mem::install(31, 1, 32);
+            let mut tree = tree_with_root(31);
+            let mut pools = SemaphorePoolTable::new();
+            // Pre-attach a small table; keep a translation beyond the failed range.
+            locked(|| {
+                map_vram_4k_run(
+                    &mut tree,
+                    va + 36 * PAGE_4K,
+                    phys,
+                    1,
+                    false,
+                    0,
+                    prot,
+                    true,
+                    kind,
+                )
+            })
+            .unwrap();
+            fail_batch_after(4, landed);
+            let prefix = locked(|| {
+                map_external_vram_segment_frames(
+                    &mut tree,
+                    va,
+                    phys,
+                    36 * PAGE_4K,
+                    false,
+                    0,
+                    prot,
+                    true,
+                    kind,
+                    true,
+                )
+            })
+            .unwrap_err();
+            fake_vid_mem::with(|f| f.fail_batch_write_len = None);
+            assert_eq!(prefix, 2 * PAGE_64K + landed as u64 * PAGE_4K);
+            let (dir, slot) = tree.pde0_of(va).unwrap();
+            let bp = tree.find_big_child(dir, slot).unwrap();
+            let sp = tree.find_child(dir, slot).unwrap();
+            for i in 0..2 {
+                assert_ne!(table_word(&tree, bp, i), 0);
+            }
+            assert_eq!(
+                locked(|| finish_or_rollback_external_map(
+                    &mut tree,
+                    va,
+                    prefix,
+                    Some(status::NO_MEMORY)
+                )),
+                status::NO_MEMORY
+            );
+            assert!(!tree.rollback_pending());
+            for i in 0..2 {
+                assert_eq!(table_word(&tree, bp, i), 0);
+            }
+            for i in 0..36 {
+                assert_eq!(table_word(&tree, sp, i), 0);
+            }
+            assert_ne!(table_word(&tree, sp, 36), 0);
+            locked(|| tree.destroy(&mut pools));
+        }
     }
 
     #[test]

@@ -23,7 +23,7 @@ DIST = ['README.md','README.ru.md','docs/HOW_IT_WORKS.md','docs/CLEAN_INSTALL_GU
 
 def stage(dst, dist=False):
     dst.mkdir(parents=True,exist_ok=False)
-    (dst/'reports').mkdir()
+    # Build reports belong to the checker, not to the source distribution.
     for key in BASE + (DIST if dist else []):
         path = ROOT/key
         if not path.exists():

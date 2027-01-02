@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 D = runpy.run_path(str(Path(__file__).resolve().with_name('zebra_doctor.py')))
-TITLE = 'Zebra V100 Inspector v1.1.1'
+TITLE = 'Zebra V100 Inspector v1.2.0'
 TABS = ('Adapter (Адаптер)', 'Sensors 1 Hz (Датчики)', 'Host & Bus (Шина и BAR)',
         'Quarantine Log (Журнал карантина)')
 GROUPS = ('GPU & Identification', 'HBM2 Memory & Page Map (.zmap v2)',
@@ -207,7 +207,7 @@ def collect(sysroot='/') -> dict:
         checks = [r for r in report['checks'] if r['bdf'] == bdf and r['check'] in
                   ('BAR0', 'BAR1', 'rom', 'link', 'acs', 'driver', 'headless')]
         cards.append(adapter(fs, dev, chip, mode, checks))
-    return dict(version='1.1.1', host=report['dmi'], other_nvidia=report['other_nvidia'],
+    return dict(version='1.2.0', host=report['dmi'], other_nvidia=report['other_nvidia'],
                 host_checks=[r for r in report['checks'] if not r['bdf']], gpus=cards)
 
 

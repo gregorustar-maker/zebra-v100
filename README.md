@@ -1,6 +1,6 @@
 <p align="center"><img src="docs/assets/zebra-v100-mascot.jpg" alt="Zebra V100 Mascot" width="760"></p>
 
-# Zebra V100 1.1.1 — Возвращаем к жизни списанные Tesla V100 с битой памятью / Rescue Retired Tesla V100 GPUs with Bad HBM2
+# Zebra V100 1.2.0 — Возвращаем к жизни списанные Tesla V100 с битой памятью / Rescue Retired Tesla V100 GPUs with Bad HBM2
 
 [Простыми словами](#plain-ru) · [In Plain English](#plain-en) · [Updating / Как обновиться](#updating) · [Install / Установка](#setup) · [First start / Первый старт](#timings) · [Inspector](#zebra-v100-inspector) · [Results / Замеры](#measured) · [Registry / Реестр](#community) · [Technical Details / Для инженеров](#english)
 
@@ -54,6 +54,16 @@ We removed the 64-page ceiling by moving bad-memory isolation directly into an o
 
 <a id="updating"></a>
 
+## v1.2.0 — faster prompt processing / быстрее читаем промпты
+
+On a V100 with bad HBM2 pages, Zebra now puts whole, healthy 64 KiB frames first and maps them with one local GPU page-table entry instead of sixteen. Reported speedup: **up to 9× in llama.cpp prefill**, not token generation. Results depend on the memory map, model and batch size. Thanks to [@opastorello](https://github.com/opastorello) for [PR #6](https://github.com/gregorustar-maker/zebra-v100/pull/6)! A fresh Git build now creates `reports/` automatically.
+
+The load-time option `v100_zebra_frame_share=60` (default) targets 60% of free clean frames per bulk allocation. `1..100` sets the target, values above 100 count as 100. If loose pages run out, Zebra may use more. Set `v100_zebra_frame_share=0` to disable both changes and use legacy single-pass 4 KiB placement. Peer mappings are unchanged.
+
+На картах с битыми страницами Zebra сначала выделяет целые здоровые фреймы по 64 КиБ и описывает каждый одной записью таблицы страниц (PTE) вместо шестнадцати. В отдельных сценариях `llama.cpp` сообщалось об ускорении чтения промпта (prefill) **до 9×**. Это не ускорение генерации токенов. Спасибо @opastorello за PR #6! При сборке из Git папка `reports/` создаётся автоматически.
+
+Параметр модуля `v100_zebra_frame_share` задаёт целевую долю свободных фреймов на одно крупное выделение: `1..100` процентов, по умолчанию `60`, выше 100 — как 100. При нехватке отдельных страниц доля может быть больше. `v100_zebra_frame_share=0` отключает и новый порядок размещения, и локальные PTE 64 КиБ: возвращается один проход со страницами 4 КиБ. P2P не меняется.
+
 ## Updating / Как обновиться
 
 **1.1.1+** — check without root, then install the latest stable release / проверить без root и установить последний стабильный релиз:
@@ -63,12 +73,12 @@ zebra-v100 update --check
 sudo zebra-v100 update
 ```
 
-**1.0.x / 1.1.0** — no `update` command yet? Run this once to download and verify 1.1.1. **Do not uninstall.** Valid `.zmap` passports stay in place: no repeat 8-minute calibration.
+**1.0.x / 1.1.0** — no `update` command yet? Run this once to download and verify 1.2.0. **Do not uninstall.** Valid `.zmap` passports stay in place: no repeat 8-minute calibration.
 
-**Если вы установили 1.0.x или 1.1.0**, команды `update` ещё нет. Скопируйте одну строку ниже. Она скачает 1.1.1, проверит SHA-256 и установит поверх старой версии. **Ничего не удаляйте.** Паспорта `.zmap` сохранятся, с действующим паспортом **8-минутная перекалибровка не нужна**.
+**Если вы установили 1.0.x или 1.1.0**, команды `update` ещё нет. Скопируйте одну строку ниже. Она скачает 1.2.0, проверит SHA-256 и установит поверх старой версии. **Ничего не удаляйте.** Паспорта `.zmap` сохранятся, с действующим паспортом **8-минутная перекалибровка не нужна**.
 
 ```bash
-(cd "$(mktemp -d)" && u=https://github.com/gregorustar-maker/zebra-v100/releases/download/v1.1.1 && f=zebra-v100-1.1.1-linux-x86_64.tar.gz && curl -fsSLO "$u/$f" && curl -fsSLO "$u/SHA256SUMS" && sha256sum -c SHA256SUMS && tar xzf "$f" && cd zebra-v100-1.1.1 && sudo ./install.sh --yes)
+(cd "$(mktemp -d)" && u=https://github.com/gregorustar-maker/zebra-v100/releases/download/v1.2.0 && f=zebra-v100-1.2.0-linux-x86_64.tar.gz && curl -fsSLO "$u/$f" && curl -fsSLO "$u/SHA256SUMS" && sha256sum -c SHA256SUMS && tar xzf "$f" && cd zebra-v100-1.2.0 && sudo ./install.sh --yes)
 ```
 
 **Git clone** — from your checkout / из каталога репозитория:
@@ -193,11 +203,11 @@ llama-bench Qwen3-30B-A3B-Instruct-2507-Q5_K_M.gguf -ngl 99 -sm layer -ts 1/1/1/
 Run line by line. **Stop if any step fails**; compare with a trusted digest before extraction. A checksum from the same source detects a bad download, not a compromised source. Review the dry run before `sudo`. / Выполняйте построчно. **При любой ошибке остановитесь.** До распаковки сверьтесь с доверенным хешем. Сумма из того же источника выявляет ошибку скачивания, но не компрометацию источника. До `sudo` изучите план.
 
 ```sh
-curl -fLO https://github.com/gregorustar-maker/zebra-v100/releases/download/v1.1.1/zebra-v100-1.1.1-linux-x86_64.tar.gz
-curl -fLO https://github.com/gregorustar-maker/zebra-v100/releases/download/v1.1.1/SHA256SUMS
+curl -fLO https://github.com/gregorustar-maker/zebra-v100/releases/download/v1.2.0/zebra-v100-1.2.0-linux-x86_64.tar.gz
+curl -fLO https://github.com/gregorustar-maker/zebra-v100/releases/download/v1.2.0/SHA256SUMS
 sha256sum -c SHA256SUMS
-tar xzf zebra-v100-1.1.1-linux-x86_64.tar.gz
-cd zebra-v100-1.1.1
+tar xzf zebra-v100-1.2.0-linux-x86_64.tar.gz
+cd zebra-v100-1.2.0
 ./install.sh --dry-run
 sudo ./install.sh
 ```

@@ -1,6 +1,7 @@
 # Build products
 target/
 dist/
+reports/
 kernel-open/nvidia/libnv_rs_kernel.a
 *.ko
 *.o

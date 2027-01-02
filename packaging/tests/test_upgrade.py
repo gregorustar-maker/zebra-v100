@@ -123,8 +123,8 @@ upgrade_zebra
 
     def test_failed_build(self):
         self.simulate('idle', 1, fail='build')
-        self.assertIn('remove -m zebra-v100 -v 1.1.1', self.events)
-        self.assertFalse((self.root/'usr/src/zebra-v100-1.1.1').exists())
+        self.assertIn('remove -m zebra-v100 -v 1.2.0', self.events)
+        self.assertFalse((self.root/'usr/src/zebra-v100-1.2.0').exists())
 
     def test_foreign(self):
         self.simulate(fail='foreign')

@@ -1,6 +1,6 @@
 <p align="center"><img src="docs/assets/zebra-v100-mascot.jpg" alt="Zebra V100 Mascot" width="760"></p>
 
-# Zebra V100 1.1.1 — Возвращаем к жизни списанные Tesla V100 с битой памятью
+# Zebra V100 1.2.0 — Возвращаем к жизни списанные Tesla V100 с битой памятью
 
 [Как обновиться](#updating) · [Установка](README.md#setup) · [Замеры](README.md#measured) · [Полная документация](README.md)
 
@@ -28,6 +28,12 @@
 
 <a id="updating"></a>
 
+## v1.2.0 — быстрее читаем промпты
+
+На картах с битыми страницами Zebra сначала выделяет целые здоровые фреймы по 64 КиБ и описывает каждый одной записью таблицы страниц (PTE) вместо шестнадцати. В отдельных сценариях `llama.cpp` сообщалось об ускорении чтения промпта (prefill) **до 9×**. Результат зависит от карты, модели и размера пакета. Это не ускорение генерации токенов. Спасибо [@opastorello](https://github.com/opastorello) за [PR #6](https://github.com/gregorustar-maker/zebra-v100/pull/6)! При сборке из Git папка `reports/` создаётся автоматически.
+
+Параметр загрузки модуля `v100_zebra_frame_share` задаёт целевую долю свободных фреймов на одно крупное выделение: `1..100` процентов, по умолчанию `60`, выше 100 — как 100. При нехватке отдельных страниц доля может быть больше. `v100_zebra_frame_share=0` отключает и новый порядок размещения, и локальные PTE 64 КиБ: возвращается один проход со страницами 4 КиБ. P2P не меняется.
+
 ## Как обновиться
 
 **1.1.1+** — check without root, then install the latest stable release / проверить без root и установить последний стабильный релиз:
@@ -37,12 +43,12 @@ zebra-v100 update --check
 sudo zebra-v100 update
 ```
 
-**1.0.x / 1.1.0** — no `update` command yet? Run this once to download and verify 1.1.1. **Do not uninstall.** Valid `.zmap` passports stay in place: no repeat 8-minute calibration.
+**1.0.x / 1.1.0** — no `update` command yet? Run this once to download and verify 1.2.0. **Do not uninstall.** Valid `.zmap` passports stay in place: no repeat 8-minute calibration.
 
-**Если вы установили 1.0.x или 1.1.0**, команды `update` ещё нет. Скопируйте одну строку ниже. Она скачает 1.1.1, проверит SHA-256 и установит поверх старой версии. **Ничего не удаляйте.** Паспорта `.zmap` сохранятся, с действующим паспортом **8-минутная перекалибровка не нужна**.
+**Если вы установили 1.0.x или 1.1.0**, команды `update` ещё нет. Скопируйте одну строку ниже. Она скачает 1.2.0, проверит SHA-256 и установит поверх старой версии. **Ничего не удаляйте.** Паспорта `.zmap` сохранятся, с действующим паспортом **8-минутная перекалибровка не нужна**.
 
 ```bash
-(cd "$(mktemp -d)" && u=https://github.com/gregorustar-maker/zebra-v100/releases/download/v1.1.1 && f=zebra-v100-1.1.1-linux-x86_64.tar.gz && curl -fsSLO "$u/$f" && curl -fsSLO "$u/SHA256SUMS" && sha256sum -c SHA256SUMS && tar xzf "$f" && cd zebra-v100-1.1.1 && sudo ./install.sh --yes)
+(cd "$(mktemp -d)" && u=https://github.com/gregorustar-maker/zebra-v100/releases/download/v1.2.0 && f=zebra-v100-1.2.0-linux-x86_64.tar.gz && curl -fsSLO "$u/$f" && curl -fsSLO "$u/SHA256SUMS" && sha256sum -c SHA256SUMS && tar xzf "$f" && cd zebra-v100-1.2.0 && sudo ./install.sh --yes)
 ```
 
 **Git clone** — from your checkout / из каталога репозитория:

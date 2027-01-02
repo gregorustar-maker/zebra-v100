@@ -1,4 +1,4 @@
-# Zebra V100 1.1.1 — Clean installation / Чистая установка
+# Zebra V100 1.2.0 — Clean installation / Чистая установка
 
 [README](../README.md) · [Download / Скачать](../README.md#setup) · [First start / Первый старт](#timings) · [Registry / Реестр](#community) · [Design / Устройство](HOW_IT_WORKS.md)
 
@@ -63,8 +63,8 @@ sudo -H /root/.cargo/bin/rustc +1.100.0 --target x86_64-unknown-none --print tar
 **RU.** Сверьте SHA-256 с доверенной контрольной суммой поставщика. Распакуйте в защищённый каталог. Если Zebra уже установлена, [обновите её поверх старой версии](../README.md#updating) без удаления. `install.sh` обычно сразу запускает службу, кроме отложенного старта в hybrid. Если плате уже нужен известный потолок, задайте его **до** установки через комплектный CLI. Используйте OBD из проверенной описи, а не адрес PCI. Номер ниже синтетический. Не подбирайте параметры вслепую: сначала изолируйте подозрительные платы.
 
 ```sh
-tar xzf zebra-v100-1.1.1-linux-x86_64.tar.gz
-cd zebra-v100-1.1.1
+tar xzf zebra-v100-1.2.0-linux-x86_64.tar.gz
+cd zebra-v100-1.2.0
 ./packaging/verify-clean-install.sh --dry-run
 # First install needs no profile. / Для чистой установки профиль не нужен.
 ```

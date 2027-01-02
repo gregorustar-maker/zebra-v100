@@ -188,6 +188,10 @@ static void healthy(u32 mib){
     assert(zebra_prepare(&pci)==0 && entry()->healthy && !entry()->total);
     char stats[512];
     assert(nv_rs_zebra_test_pfn()==U32_MAX && !nv_rs_nvlink_disable_mask());
+    assert(nv_rs_zebra_frame_share() == 60);
+    v100_zebra_frame_share = 0;
+    assert(nv_rs_zebra_frame_share() == 0);
+    v100_zebra_frame_share = 60;
     nv_rs_nvlink_publish(&pci, 15, 16, 32);
     nv_rs_zebra_test_result(&pci, 0, true);
     nv_rs_zebra_clocks(&pci,555000,450000,450000,702000);

@@ -13,7 +13,7 @@ import runpy
 ROOT = Path(__file__).resolve().parents[1]
 stage = runpy.run_path(str(ROOT/'packaging/stage.py'))['stage']
 
-NAME='zebra-v100-1.1.1'
+NAME='zebra-v100-1.2.0'
 DIST=ROOT/'dist'
 
 

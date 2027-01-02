@@ -33,7 +33,7 @@ class Update(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     Z['verify_archive'](path, bad)
 
-    def invoke(self, *args, version='1.2.0', corrupt=False, extra=None, uid=0):
+    def invoke(self, *args, version='1.3.0', corrupt=False, extra=None, uid=0):
         raw = io.BytesIO()
         base = 'zebra-v100-' + version
         with tarfile.open(fileobj=raw, mode='w:gz') as tar:
@@ -78,9 +78,9 @@ class Update(unittest.TestCase):
         return out.getvalue()
 
     def test_check(self):
-        self.assertIn('update available: v1.2.0 https://github.com/', self.invoke('--check', uid=123))
+        self.assertIn('update available: v1.3.0 https://github.com/', self.invoke('--check', uid=123))
         self.assertEqual(self.requests, [('https://api.github.com/repos/gregorustar-maker/zebra-v100/releases/latest', 5)])
-        self.assertIn('up to date', self.invoke('--check', '--force', version='1.1.1', uid=123))
+        self.assertIn('up to date', self.invoke('--check', '--force', version='1.2.0', uid=123))
         self.assertFalse(self.calls)
         with self.assertRaises(ValueError):
             self.invoke(uid=123)
@@ -93,21 +93,21 @@ class Update(unittest.TestCase):
         (args, cwd), = self.calls
         self.assertEqual(args[1:], ['./install.sh', '--upgrade', '--yes'])
         self.assertFalse(cwd.parent.exists())
-        self.invoke(version='1.1.1')
+        self.invoke(version='1.2.0')
         self.assertFalse(self.calls)
-        self.invoke('--force', version='1.1.1')
+        self.invoke('--force', version='1.2.0')
         self.assertEqual(self.calls[0][0][1:], ['./install.sh', '--upgrade'])
 
     def test_corruption_and_traversal(self):
         with self.assertRaisesRegex(ValueError, 'SHA-256'):
             self.invoke(corrupt=True)
         self.assertFalse(self.calls)
-        for name in ('/absolute', 'other/file', 'zebra-v100-1.2.0/../out', 'zebra-v100-1.2.0/install.sh'):
+        for name in ('/absolute', 'other/file', 'zebra-v100-1.3.0/../out', 'zebra-v100-1.3.0/install.sh'):
             with self.assertRaises(ValueError):
                 self.invoke(extra=tarfile.TarInfo(name))
             self.assertFalse(self.calls)
         for kind in (tarfile.SYMTYPE, tarfile.LNKTYPE, tarfile.FIFOTYPE):
-            link = tarfile.TarInfo('zebra-v100-1.2.0/link')
+            link = tarfile.TarInfo('zebra-v100-1.3.0/link')
             link.type, link.linkname = kind, '/etc'
             with self.assertRaises(ValueError):
                 self.invoke(extra=link)

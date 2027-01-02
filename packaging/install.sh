@@ -12,7 +12,7 @@ done
 root=$(cd "$(dirname "$0")" && pwd -P)
 [[ ! -f $root/bin/zebra-v100 ]] || root=$(dirname "$root")
 cd "$root"
-name=zebra-v100 ver=1.1.1 release=580.178.04
+name=zebra-v100 ver=1.2.0 release=580.178.04
 rule=/etc/udev/rules.d/99-zebra-v100-headless.rules
 phase() { printf '[%s] %s\n' "$(date -u +%FT%T.%3NZ)" "$*"; }
 k=$(uname -r)

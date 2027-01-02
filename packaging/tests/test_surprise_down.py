@@ -13,9 +13,9 @@ PKG = Path(__file__).resolve().parents[1]
 class SurpriseDown(unittest.TestCase):
     def test_release(self):
         self.assertIn('TimeoutStopSec=15s', (PKG/'zebra-v100.service').read_text().splitlines())
-        self.assertEqual('zebra-v100-1.1.1', runpy.run_path(str(PKG/'release.py'))['NAME'])
+        self.assertEqual('zebra-v100-1.2.0', runpy.run_path(str(PKG/'release.py'))['NAME'])
         for path in ('dkms.conf', 'install.sh', 'uninstall.sh', '../version.mk', '../Cargo.toml'):
-            self.assertIn('1.1.1', (PKG/path).read_text())
+            self.assertIn('1.2.0', (PKG/path).read_text())
 
     def test_endpoint_loss(self):
         cli = runpy.run_path(str(PKG/'bin/zebra-v100'))

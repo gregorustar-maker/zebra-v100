@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-"""Zebra V100 1.1.1 • GV100 management and portable passport tools."""
+"""Zebra V100 1.2.0 • GV100 management and portable passport tools."""
 import argparse
 import contextlib
 import errno
@@ -20,7 +20,7 @@ import urllib.request
 from http.client import HTTPException
 from pathlib import Path
 
-VERSION = '1.1.1'
+VERSION = '1.2.0'
 PCI = Path('/sys/bus/pci/devices')
 MODULES = Path('/sys/module')
 DEV = Path('/dev')
@@ -632,8 +632,8 @@ UPDATING = '''Updating / Как обновиться
   1.1.1+: zebra-v100 update --check     (no sudo / без sudo)
           sudo zebra-v100 update
   1.0.x / 1.1.0: git pull && sudo ./install.sh --yes
-  Or download and verify 1.1.1 / Или скачайте и проверьте 1.1.1:
-  (cd "$(mktemp -d)" && u=https://github.com/gregorustar-maker/zebra-v100/releases/download/v1.1.1 && f=zebra-v100-1.1.1-linux-x86_64.tar.gz && curl -fsSLO "$u/$f" && curl -fsSLO "$u/SHA256SUMS" && sha256sum -c SHA256SUMS && tar xzf "$f" && cd zebra-v100-1.1.1 && sudo ./install.sh --yes)
+  Or download and verify 1.2.0 / Или скачайте и проверьте 1.2.0:
+  (cd "$(mktemp -d)" && u=https://github.com/gregorustar-maker/zebra-v100/releases/download/v1.2.0 && f=zebra-v100-1.2.0-linux-x86_64.tar.gz && curl -fsSLO "$u/$f" && curl -fsSLO "$u/SHA256SUMS" && sha256sum -c SHA256SUMS && tar xzf "$f" && cd zebra-v100-1.2.0 && sudo ./install.sh --yes)
   Keeps valid .zmap passports; no 8-minute rescan / Паспорта сохраняются, без перекалибровки.'''
 
 
