@@ -462,7 +462,7 @@ fn bus_flush<I: Io>(io: &mut I, policy: Invalidate) -> Result<(), NvStatus> {
     let mut polls = crate::gpu::bar0_poll::HostBudget::new();
     while crate::gpu::bar0_poll::status_word(io.read32(FLUSH)?)? & 3 != 0 {
         if !polls.take() {
-            return Err(crate::rmapi::status::TIMEOUT.into());
+            return Err(crate::rmapi::status::TIMEOUT);
         }
         if last == bar2_setup::TIMEOUT {
             io.read32(FLUSH)?;
@@ -2287,7 +2287,7 @@ fn wait_for_bind<I: Io>(io: &mut I, policy: Invalidate) -> Result<bool, NvStatus
     let mut polls = crate::gpu::bar0_poll::HostBudget::new();
     loop {
         if !polls.take() {
-            return Err(crate::rmapi::status::TIMEOUT.into());
+            return Err(crate::rmapi::status::TIMEOUT);
         }
         let word = read_bind_register(io, BIND_STATUS, policy)?;
         if word & BAR1_BIND_BUSY == 0 {

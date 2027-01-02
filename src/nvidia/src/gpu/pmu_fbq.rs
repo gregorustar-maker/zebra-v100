@@ -1456,7 +1456,7 @@ impl Transport {
         let mut polls = crate::gpu::bar0_poll::HostBudget::new();
         loop {
             if !polls.take() {
-                return Err(crate::rmapi::status::TIMEOUT.into());
+                return Err(crate::rmapi::status::TIMEOUT);
             }
             if io.interrupt_pass()? {
                 self.pass(io, scratch)?;

@@ -264,7 +264,7 @@ fn scrub_wait<S: Io>(io: &mut S) -> Result<NvStatus, NvStatus> {
         let mut polls = crate::gpu::bar0_poll::HostBudget::new();
         let status = loop {
             if !polls.take() {
-                return Err(crate::rmapi::status::TIMEOUT.into());
+                return Err(crate::rmapi::status::TIMEOUT);
             }
             if crate::gpu::bar0_poll::status_word(io.read32(DMACTL)?)? & 6 == 0 {
                 break NvStatus::OK;
@@ -294,7 +294,7 @@ fn idle_wait<S: Io>(io: &mut S) -> Result<NvStatus, NvStatus> {
     let mut polls = crate::gpu::bar0_poll::HostBudget::new();
     loop {
         if !polls.take() {
-            return Err(crate::rmapi::status::TIMEOUT.into());
+            return Err(crate::rmapi::status::TIMEOUT);
         }
         let value = crate::gpu::bar0_poll::status_word(io.read32(IDLESTATE)?)?;
         if (value >> 1) & 0x7fff == 0 && value & 1 == 0 {
@@ -353,7 +353,7 @@ fn bind_wait<S: Io>(io: &mut S, falcon_3af: bool, mode: u32) -> Result<NvStatus,
         let mut polls = crate::gpu::bar0_poll::HostBudget::new();
         loop {
             if !polls.take() {
-                return Err(crate::rmapi::status::TIMEOUT.into());
+                return Err(crate::rmapi::status::TIMEOUT);
             }
             let value = crate::gpu::bar0_poll::status_word(io.read32(BIND_STATE)?)?;
             match value >> 12 & 7 {

@@ -18,7 +18,6 @@ pub mod acr_wpr_region;
 pub mod ada_tensor_unlock;
 pub mod balance_guard;
 pub mod bar0_poll;
-pub mod retirement;
 pub mod base_load;
 pub mod base_post_load;
 pub mod base_pre_init;
@@ -183,6 +182,7 @@ pub mod kepler_clk_1371c0;
 pub mod kepler_flag_bits;
 pub mod kepler_gr_bundle;
 pub mod kepler_gr_idle;
+pub mod retirement;
 #[rustfmt::skip]
 pub mod kepler_hal_slot_map;
 #[cfg(test)]

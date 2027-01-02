@@ -17,9 +17,25 @@ fn gm107_rom() -> [u8; 3074] {
 
 /// The levels of the board's PWM voltage device: Voltage Device Table 5.0 base 600,000 uV, range
 /// 600,000 uV, period 96 (stock builder `_nv000251rm`: `uV = duty * range / period + base`).
-#[cfg(local_rom_oracles)]
 fn gm107_levels() -> [u32; 97] {
     core::array::from_fn(|duty| 600_000 + duty as u32 * 600_000 / 96)
+}
+
+/// The captured chain outputs let us test PWM rounding even without the private ROM.
+#[test]
+fn gm107_rounding_matches_captured_chains() {
+    let levels = gm107_levels();
+    for case in ROM_CASES {
+        assert_eq!(case.entry.len(), ROM_MIDPOINT.len());
+        for (i, &uv) in case.chain.iter().enumerate() {
+            let at = (case.speedo, case.temperature, case.select, i);
+            assert_eq!(
+                round_up_to_level(uv, &levels, true),
+                case.rounded[i],
+                "{at:?}"
+            );
+        }
+    }
 }
 
 fn temperature(select: u8, reading: i32) -> Temperature {

@@ -2210,8 +2210,11 @@ fn video_scatter_gaps(
 ) {
     // The frame walk uses exclusive ends. Keep the legacy inclusive walk for an unbounded heap.
     if share != 0 && !reverse && last != u64::MAX {
-        zebra_frames_first(first, split, last, bytes, ceiling, share, sorted, zebra, take);
-    } else if video_gaps(split, last, sorted, reverse, zebra, &mut *take).is_none() && split > first {
+        zebra_frames_first(
+            first, split, last, bytes, ceiling, share, sorted, zebra, take,
+        );
+    } else if video_gaps(split, last, sorted, reverse, zebra, &mut *take).is_none() && split > first
+    {
         video_gaps(first, split - 1, sorted, reverse, zebra, take);
     }
 }
@@ -2271,7 +2274,11 @@ fn zebra_frames_first(
         // every frame after them off the 64 KiB grid.
         // Count frames before multiplying: even u64::MAX / FRAME * 100 fits. Round
         // the percentage only once (e.g. 60% of five frames is three, not two).
-        let forced = bytes.saturating_sub(loose).div_ceil(FRAME).min(budget / FRAME) * FRAME;
+        let forced = bytes
+            .saturating_sub(loose)
+            .div_ceil(FRAME)
+            .min(budget / FRAME)
+            * FRAME;
         let shared = (free / FRAME * u64::from(share.min(100)) / 100) * FRAME;
         budget = budget.min(shared.max(forced));
         if budget > free {
@@ -2608,9 +2615,22 @@ fn video_request<A: RmAlloc>(
             };
             let ceiling = region.last.saturating_sub(ZEBRA_FRAME_RESERVE_SPAN - 1) / FRAME * FRAME;
             // A heap no larger than the reserve keeps the single-pass placement.
-            let share = if bulk && ceiling > region.base { zebra_frame_share() } else { 0 };
+            let share = if bulk && ceiling > region.base {
+                zebra_frame_share()
+            } else {
+                0
+            };
             video_scatter_gaps(
-                first, split, last, bytes, ceiling, share, reverse, sorted, zebra, &mut take_free,
+                first,
+                split,
+                last,
+                bytes,
+                ceiling,
+                share,
+                reverse,
+                sorted,
+                zebra,
+                &mut take_free,
             );
             if let Some(err) = alloc_err {
                 free_scatter_chain(scatters_ref, head_id);
@@ -11725,36 +11745,59 @@ mod tests {
         let place = |bytes: u64, share: u32| {
             let mut runs = std::vec::Vec::new();
             let mut remaining = bytes;
-            zebra_frames_first(0, 0, last, bytes, ceiling, share, &[], zebra, &mut |a, b| {
-                let len = (b - a + 1).min(remaining);
-                runs.push((a, len));
-                remaining -= len;
-                (remaining == 0).then_some(())
-            });
+            zebra_frames_first(
+                0,
+                0,
+                last,
+                bytes,
+                ceiling,
+                share,
+                &[],
+                zebra,
+                &mut |a, b| {
+                    let len = (b - a + 1).min(remaining);
+                    runs.push((a, len));
+                    remaining -= len;
+                    (remaining == 0).then_some(())
+                },
+            );
             assert_eq!(remaining, 0);
             runs
         };
         let whole = |&(base, len): &(u64, u64)| base % FRAME == 0 && len % FRAME == 0;
-        let head = |runs: &[(u64, u64)]| runs.iter().take_while(|r| whole(r)).map(|r| r.1).sum::<u64>();
+        let head = |runs: &[(u64, u64)]| {
+            runs.iter()
+                .take_while(|r| whole(r))
+                .map(|r| r.1)
+                .sum::<u64>()
+        };
 
         // Unlimited: every whole frame below the reserve, in address order, then 4 KiB pages.
         let runs = place(frames_below + mib, 100);
         assert_eq!(head(&runs), frames_below);
-        assert!(runs.windows(2).take_while(|w| whole(&w[1])).all(|w| w[1].0 > w[0].0));
-        assert!(runs.iter().all(|r| r.0 + r.1 <= ceiling && (whole(r) || (r.0 >> 20) & 1 == 1)));
+        assert!(runs
+            .windows(2)
+            .take_while(|w| whole(&w[1]))
+            .all(|w| w[1].0 > w[0].0));
+        assert!(runs
+            .iter()
+            .all(|r| r.0 + r.1 <= ceiling && (whole(r) || (r.0 >> 20) & 1 == 1)));
 
         // Limited: the share of the free frames first, then 4 KiB pages only; the frames the
         // first pass left are not touched while 4 KiB pages remain.
         let budget = (frames_below / FRAME * 60 / 100) * FRAME;
         let runs = place(frames_below + mib, 60);
         assert_eq!(head(&runs), budget);
-        assert_eq!(runs.iter().filter(|r| whole(r)).map(|r| r.1).sum::<u64>(), budget);
+        assert_eq!(
+            runs.iter().filter(|r| whole(r)).map(|r| r.1).sum::<u64>(),
+            budget
+        );
         assert!(runs.iter().all(|r| whole(r) || (r.0 >> 20) & 1 == 1));
 
         // A request the 4 KiB pages cannot complete takes the rest from frames in the first
         // pass, past the share: no frame comes after a 4 KiB page, so every frame stays at a
         // 64 KiB multiple of the logical offset.
-        let loose = (last + 1) / 2 / 4 * 3;
+        let loose = last.div_ceil(2) / 4 * 3;
         let forced = budget + 64 * mib;
         let runs = place(loose + forced, 60);
         assert_eq!(head(&runs), forced);
@@ -11763,9 +11806,9 @@ mod tests {
 
         // A request for all the good memory gets every page exactly once: every frame, below
         // and above the reserve, then the 4 KiB pages.
-        let good = (last + 1) / 2 + loose;
+        let good = last.div_ceil(2) + loose;
         let mut runs = place(good, 60);
-        assert_eq!(head(&runs), (last + 1) / 2);
+        assert_eq!(head(&runs), last.div_ceil(2));
         assert!(runs.iter().skip_while(|r| whole(r)).all(|r| !whole(r)));
         runs.sort_unstable();
         assert!(runs.windows(2).all(|w| w[0].0 + w[0].1 <= w[1].0));
