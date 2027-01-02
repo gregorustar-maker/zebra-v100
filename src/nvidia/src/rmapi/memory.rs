@@ -2172,6 +2172,12 @@ fn video_gaps<R>(
 /// large bulk allocation still find whole frames.
 const ZEBRA_FRAME_RESERVE_SPAN: u64 = 2 << 30;
 
+/// Percent of the free whole clean frames one Zebra bulk allocation may take (1..=100).
+/// Below 100 a large allocation leaves frames, and so 64 KiB mappings, for the bulk
+/// allocations that follow it.
+pub static ZEBRA_FRAME_SHARE: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(100);
+
 /// The whole 64 KiB frames of the good run `[low, high]` below `ceiling`, as `(start, end)`.
 fn zebra_whole_frames(low: u64, high: u64, ceiling: u64) -> Option<(u64, u64)> {
     let (start, span) = aligned_free_span(low, high, FRAME)?;
@@ -2179,14 +2185,18 @@ fn zebra_whole_frames(low: u64, high: u64, ceiling: u64) -> Option<(u64, u64)> {
     (end > start).then_some((start, end))
 }
 
-/// Zebra bulk placement in two passes over the same gaps: whole clean 64 KiB frames first, in
-/// address order, then the 4 KiB remainders. The frames sit at 64 KiB multiples of the logical
-/// offset, so the external mapping can give them 64 KiB PTEs; a masked board has no clean 2 MiB
-/// run, and 4 KiB PTEs alone cost TLB reach on every bulk read.
+/// Zebra bulk placement in three passes over the same gaps: whole clean 64 KiB frames first, in
+/// address order, then the 4 KiB pages outside whole frames, then the frames the first pass
+/// left. The first-pass frames sit at 64 KiB multiples of the logical offset, so the external
+/// mapping can give them 64 KiB PTEs; a masked board has no clean 2 MiB run, and 4 KiB PTEs
+/// alone cost TLB reach on every bulk read.
+///
+/// The first pass takes frames below `ceiling` only, and no more than `share` percent of the
+/// free ones, so frames remain for the frame-policy and bulk allocations that follow.
 ///
 /// `take` is the scatter builder of [`video_request`]: it takes the whole range it is given
 /// (less if the request ends inside it) and returns `Some` when the request is complete or the
-/// chain could not grow. The first pass is not in `sorted` yet, so the second pass recomputes
+/// chain could not grow. The first pass is not in `sorted` yet, so the third pass recomputes
 /// what it took from `cut`, the point where the first pass stopped.
 #[allow(clippy::too_many_arguments)]
 fn zebra_frames_first(
@@ -2195,6 +2205,7 @@ fn zebra_frames_first(
     last: u64,
     bytes: u64,
     ceiling: u64,
+    share: u32,
     sorted: &[Extent],
     zebra: Option<Zebra>,
     take: &mut impl FnMut(u64, u64) -> Option<()>,
@@ -2203,9 +2214,25 @@ fn zebra_frames_first(
     let walks = [(split, last), (first, split.wrapping_sub(1))];
     let walks = &walks[..if split > first { 2 } else { 1 }];
     let mut budget = bytes / FRAME * FRAME;
-    let mut cut: Option<(usize, u64)> = None;
+    if share < 100 {
+        let mut free = 0u64;
+        for &(lo, hi) in walks {
+            video_gaps(lo, hi, sorted, false, zebra, |low, high| {
+                if let Some((start, end)) = zebra_whole_frames(low, high, ceiling) {
+                    free += end - start;
+                }
+                None::<()>
+            });
+        }
+        budget = budget.min(free / 100 * u64::from(share) / FRAME * FRAME);
+    }
+    // Without a budget the first pass took nothing, from the first address on.
+    let mut cut: Option<(usize, u64)> = (budget == 0).then_some((0, 0));
     let mut finished = false;
     for (walk, &(lo, hi)) in walks.iter().enumerate() {
+        if cut.is_some() {
+            break;
+        }
         video_gaps(lo, hi, sorted, false, zebra, |low, high| {
             let (start, end) = zebra_whole_frames(low, high, ceiling)?;
             let len = (end - start).min(budget);
@@ -2220,32 +2247,37 @@ fn zebra_frames_first(
             }
             None
         });
-        if finished || cut.is_some() {
-            break;
+        if finished {
+            return;
         }
     }
-    if finished {
-        return;
-    }
-    for (walk, &(lo, hi)) in walks.iter().enumerate() {
+    for &(lo, hi) in walks {
         let done = video_gaps(lo, hi, sorted, false, zebra, |low, high| {
             let (start, span) = aligned_free_span(low, high, PAGE_4K)?;
             let end = start + span;
-            let taken = zebra_whole_frames(low, high, ceiling).and_then(|(s, e)| {
-                let e = match cut {
-                    Some((cut_walk, addr)) if cut_walk == walk => e.min(addr),
-                    Some((cut_walk, _)) if cut_walk < walk => s,
-                    _ => e,
-                };
-                (e > s).then_some((s, e))
-            });
-            let (taken_lo, taken_hi) = taken.unwrap_or((end, end));
-            for (a, b) in [(start, taken_lo), (taken_hi, end)] {
+            let (frames_lo, frames_hi) =
+                zebra_whole_frames(low, high, u64::MAX).unwrap_or((end, end));
+            for (a, b) in [(start, frames_lo), (frames_hi, end)] {
                 if b > a && take(a, b - 1).is_some() {
                     return Some(());
                 }
             }
             None
+        });
+        if done.is_some() {
+            return;
+        }
+    }
+    for (walk, &(lo, hi)) in walks.iter().enumerate() {
+        let done = video_gaps(lo, hi, sorted, false, zebra, |low, high| {
+            let (start, end) = zebra_whole_frames(low, high, u64::MAX)?;
+            let below = end.min(ceiling).max(start);
+            let taken = match cut {
+                Some((cut_walk, addr)) if cut_walk == walk => addr.clamp(start, below),
+                Some((cut_walk, _)) if cut_walk < walk => start,
+                _ => below,
+            };
+            (end > taken && take(taken, end - 1).is_some()).then_some(())
         });
         if done.is_some() {
             return;
@@ -2520,15 +2552,19 @@ fn video_request<A: RmAlloc>(
             } else {
                 first
             };
-            if bulk && !reverse {
-                let ceiling =
-                    (region.last + 1).saturating_sub(ZEBRA_FRAME_RESERVE_SPAN) / FRAME * FRAME;
+            let ceiling =
+                (region.last + 1).saturating_sub(ZEBRA_FRAME_RESERVE_SPAN) / FRAME * FRAME;
+            // A heap no larger than the reserve keeps the single-pass placement.
+            if bulk && !reverse && ceiling > region.base {
                 zebra_frames_first(
                     first,
                     split,
                     last,
                     bytes,
                     ceiling,
+                    ZEBRA_FRAME_SHARE
+                        .load(core::sync::atomic::Ordering::Relaxed)
+                        .clamp(1, 100),
                     sorted,
                     zebra,
                     &mut take_free,

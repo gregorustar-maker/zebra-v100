@@ -219,6 +219,7 @@ unsafe extern "C" {
     fn nv_rs_zebra_clocks(pci: *mut core::ffi::c_void, xbar: u32, sys: u32, nvd: u32, mem: u32);
     fn nv_rs_zebra_bios(pci: *mut core::ffi::c_void, version: u32, oem: u8);
     fn nv_rs_zebra_test_pfn() -> u32;
+    fn nv_rs_zebra_frame_share() -> u32;
     fn nv_rs_zebra_test_result(pci: *mut core::ffi::c_void, pfn: u32, added: bool);
     #[cfg(all(not(nv_rs_edu_guest), not(feature = "host"), not(test)))]
     fn nv_rs_rmapi_purge_pgraph_rc_gpu(gpu_id: u32);
@@ -6797,6 +6798,10 @@ pub(crate) unsafe fn activate_runtime(
         apply_gv100_retired_pages(node, gpu_id, pci)?;
         let zebra = crate::zebra::map(pci);
         node.classes.memory.set_zebra(gpu_id, zebra).map_err(|_| -12)?;
+        nv_rs_core::rmapi::memory::ZEBRA_FRAME_SHARE.store(
+            nv_rs_zebra_frame_share(),
+            core::sync::atomic::Ordering::Relaxed,
+        );
         // Explicit physical-page self-test only, under the node guard, before
         // publishing the user heap. DBE counters and fault VAs are not PFNs.
         if let Some(map) = zebra {

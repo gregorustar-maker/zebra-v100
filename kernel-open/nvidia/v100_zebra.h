@@ -26,6 +26,9 @@ static unsigned int v100_zebra_quarantine_test_pfn = U32_MAX;
 module_param(v100_zebra_quarantine_test_pfn, uint, 0444);
 MODULE_PARM_DESC(v100_zebra_quarantine_test_pfn, "Self-test: exclude one physical PFN from each applicable Zebra RM heap (UINT_MAX=off)");
 module_param(v100_zebra_sim_inforom_fault, uint, 0444);
+static unsigned int v100_zebra_frame_share = 100;
+module_param(v100_zebra_frame_share, uint, 0444);
+MODULE_PARM_DESC(v100_zebra_frame_share, "Zebra: percent of the free clean 64 KiB frames one bulk allocation may take, leaving the rest to later ones (1..100, default 100)");
 MODULE_PARM_DESC(v100_zebra_sim_inforom_fault, "Simulate InfoROM faults: 1=OBD, 2=PBL, 3=both (default 0)");
 static char *v100_zebra_rescan_serial = "";
 module_param(v100_zebra_auto_fastcheck, bool, 0444);
@@ -116,6 +119,7 @@ extern bool nv_rs_disable_ecc(void);
  * snapshots and never acquires the RM lock or dereferences a PCI token. */
 u32 nv_rs_nvlink_disable_mask(void);
 u32 nv_rs_zebra_test_pfn(void);
+u32 nv_rs_zebra_frame_share(void);
 void nv_rs_zebra_test_result(struct nv_rs_pci *p, u32 pfn, bool added);
 void nv_rs_nvlink_publish(struct nv_rs_pci *p, u32 active, u32 masked, u32 failed);
 void nv_rs_zebra_open_loop(struct nv_rs_pci *p);
@@ -125,6 +129,7 @@ void nv_rs_zebra_clocks(struct nv_rs_pci *p, u32 xbar, u32 sys, u32 nvd, u32 mem
 
 u32 nv_rs_nvlink_disable_mask(void) { return v100_nvlink_disable_mask & 63; }
 u32 nv_rs_zebra_test_pfn(void) { return v100_zebra_quarantine_test_pfn; }
+u32 nv_rs_zebra_frame_share(void) { return v100_zebra_frame_share; }
 
 void nv_rs_zebra_test_result(struct nv_rs_pci *p, u32 pfn, bool added)
 {
