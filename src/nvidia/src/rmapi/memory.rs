@@ -2174,9 +2174,11 @@ const ZEBRA_FRAME_RESERVE_SPAN: u64 = 2 << 30;
 
 /// Percent of the free whole clean frames one Zebra bulk allocation may take (1..=100).
 /// Below 100 a large allocation leaves frames, and so 64 KiB mappings, for the bulk
-/// allocations that follow it.
+/// allocations that follow it: a model's weights come first and would otherwise take every
+/// frame, leaving its working buffers on 4 KiB PTEs, and batched work is bound by those
+/// buffers. The module parameter `v100_zebra_frame_share` sets it.
 pub static ZEBRA_FRAME_SHARE: core::sync::atomic::AtomicU32 =
-    core::sync::atomic::AtomicU32::new(100);
+    core::sync::atomic::AtomicU32::new(60);
 
 /// The whole 64 KiB frames of the good run `[low, high]` below `ceiling`, as `(start, end)`.
 fn zebra_whole_frames(low: u64, high: u64, ceiling: u64) -> Option<(u64, u64)> {
@@ -11532,6 +11534,122 @@ mod tests {
         }
         assert_eq!(table.scatter_segment_count(), 0);
         assert_eq!(table.video_heap_stats(7, window).unwrap().0, holes);
+    }
+
+    #[test]
+    fn zebra_bulk_takes_whole_frames_first() {
+        use crate::mmu::placement::zebra::BadPfns;
+        use std::boxed::Box;
+        // Every odd MiB has four bad 4 KiB pages in each 64 KiB frame; the even MiBs are clean.
+        let bad: &'static mut BadPfns = Box::leak(std::vec![0u64; 1 << 15].into_boxed_slice());
+        for pair in bad.as_chunks_mut::<8>().0 {
+            pair[4..].copy_from_slice(&[0x1111_1111_1111_1111; 4]);
+        }
+        let mut table = Table::<DefaultAlloc>::new();
+        let region = VideoRegion {
+            base: 0,
+            last: (8u64 << 30) - 1,
+        };
+        table.set_zebra(7, Some(Zebra(bad))).unwrap();
+        let mib = 1u64 << 20;
+        let bulk = |table: &mut Table<DefaultAlloc>, handle: u32, size: u64| {
+            let mut b = make_video_block(size, 2, FLAG_ALIGNMENT_FORCE, PAGE_2M);
+            put(&mut b, 24, (2 << 27) | (3 << 23));
+            table.prepare_zebra_user(7, &mut b);
+            let v = table.video_alloc(7, &mut b, &region).unwrap();
+            let mut runs = std::vec::Vec::new();
+            table
+                .visit_video_extents(v.offset, v.size, v.scatter_id, |e| {
+                    runs.push((e.base, e.last - e.base + 1));
+                    Ok(())
+                })
+                .unwrap();
+            let mut obj = video_object(7, handle, v.offset, v.size, v.scatter_id);
+            if let Backing::Video { page, .. } = &mut obj.backing {
+                *page = v.page;
+            }
+            table.insert(obj).unwrap();
+            runs
+        };
+
+        // Six whole even MiBs in address order, at 64 KiB multiples of the logical offset, then
+        // two 4 KiB pages from an odd MiB.
+        let runs = bulk(&mut table, 1, 6 * mib + 2 * PAGE_4K);
+        assert_eq!(runs.len(), 7);
+        for (i, &(base, len)) in runs[..6].iter().enumerate() {
+            assert_eq!((len, base % (2 * mib)), (mib, 0));
+            assert!(i == 0 || base > runs[i - 1].0);
+        }
+        assert_eq!((runs[6].1, (runs[6].0 >> 20) & 1), (2 * PAGE_4K, 1));
+
+        // A frame-policy allocation made afterwards still finds a whole frame.
+        let mut small = make_video_block(mib, 2, 0, 0);
+        table.prepare_zebra_user(7, &mut small);
+        let v = table.video_alloc(7, &mut small, &region).unwrap();
+        let mut whole = true;
+        table
+            .visit_video_extents(v.offset, v.size, v.scatter_id, |e| {
+                whole &= e.base % FRAME == 0 && (e.last + 1) % FRAME == 0;
+                Ok(())
+            })
+            .unwrap();
+        assert!(whole);
+    }
+
+    #[test]
+    fn zebra_frame_share_limits_the_first_pass() {
+        use crate::mmu::placement::zebra::BadPfns;
+        use std::boxed::Box;
+        // Every odd MiB has four bad 4 KiB pages in each 64 KiB frame; the even MiBs are clean.
+        let bad: &'static mut BadPfns = Box::leak(std::vec![0u64; 1 << 15].into_boxed_slice());
+        for pair in bad.as_chunks_mut::<8>().0 {
+            pair[4..].copy_from_slice(&[0x1111_1111_1111_1111; 4]);
+        }
+        let zebra = Some(Zebra(bad));
+        let mib = 1u64 << 20;
+        let last = (8u64 << 30) - 1;
+        let ceiling = last + 1 - ZEBRA_FRAME_RESERVE_SPAN;
+        let frames_below = ceiling / 2;
+        let place = |bytes: u64, share: u32| {
+            let mut runs = std::vec::Vec::new();
+            let mut remaining = bytes;
+            zebra_frames_first(0, 0, last, bytes, ceiling, share, &[], zebra, &mut |a, b| {
+                let len = (b - a + 1).min(remaining);
+                runs.push((a, len));
+                remaining -= len;
+                (remaining == 0).then_some(())
+            });
+            assert_eq!(remaining, 0);
+            runs
+        };
+        let whole = |&(base, len): &(u64, u64)| base % FRAME == 0 && len % FRAME == 0;
+        let head = |runs: &[(u64, u64)]| runs.iter().take_while(|r| whole(r)).map(|r| r.1).sum::<u64>();
+
+        // Unlimited: every whole frame below the reserve, in address order, then 4 KiB pages.
+        let runs = place(frames_below + mib, 100);
+        assert_eq!(head(&runs), frames_below);
+        assert!(runs.windows(2).take_while(|w| whole(&w[1])).all(|w| w[1].0 > w[0].0));
+        assert!(runs.iter().all(|r| r.0 + r.1 <= ceiling && (whole(r) || (r.0 >> 20) & 1 == 1)));
+
+        // Limited: the share of the free frames first, then 4 KiB pages only; the frames the
+        // first pass left are not touched while 4 KiB pages remain.
+        let budget = frames_below / 100 * 60 / FRAME * FRAME;
+        let runs = place(frames_below + mib, 60);
+        assert_eq!(head(&runs), budget);
+        assert_eq!(runs.iter().filter(|r| whole(r)).map(|r| r.1).sum::<u64>(), budget);
+        assert!(runs.iter().all(|r| whole(r) || (r.0 >> 20) & 1 == 1));
+
+        // A request for all the good memory gets every page exactly once: the share, the
+        // 4 KiB pages, then the frames left below and above the reserve.
+        let good = (last + 1) / 2 + (last + 1) / 2 / 4 * 3;
+        let mut runs = place(good, 60);
+        assert_eq!(head(&runs), budget);
+        runs.sort_unstable();
+        assert!(runs.windows(2).all(|w| w[0].0 + w[0].1 <= w[1].0));
+        assert_eq!(runs.iter().map(|r| r.1).sum::<u64>(), good);
+
+        // A small request is not limited below its own size.
+        assert_eq!(place(2 * FRAME, 1), [(0, 2 * FRAME)]);
     }
 
     fn eviction_video(offset: u64, bytes: u64) -> Backing {
